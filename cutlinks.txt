@@ -1,0 +1,15 @@
+PluginAbi.h
+https://github.com/Fennec-F0x/link/blob/main/sdk_cut/PluginAbi/part1.txt
+https://github.com/Fennec-F0x/link/blob/main/sdk_cut/PluginAbi/part2.txt
+PluginI18n.h
+https://github.com/Fennec-F0x/link/blob/main/sdk_cut/PluginI18n/PluginI18n.h
+PluginInfoWindow.h
+https://github.com/Fennec-F0x/link/blob/main/sdk_cut/PluginInfoWindow/PluginInfoWindow.h
+PluginSDK.h
+https://github.com/Fennec-F0x/link/blob/main/sdk_cut/PluginSDK/part1.txt
+https://github.com/Fennec-F0x/link/blob/main/sdk_cut/PluginSDK/part2.txt
+https://github.com/Fennec-F0x/link/blob/main/sdk_cut/PluginSDK/part3.txt
+https://github.com/Fennec-F0x/link/blob/main/sdk_cut/PluginSDK/part4.txt
+https://github.com/Fennec-F0x/link/blob/main/sdk_cut/PluginSDK/part5.txt
+PluginUi.h
+https://github.com/Fennec-F0x/link/blob/main/sdk_cut/PluginUi/PluginUi.h
