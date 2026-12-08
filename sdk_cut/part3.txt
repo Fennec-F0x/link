@@ -1,0 +1,693 @@
+
+    // The current area's stash objects (own and guild), rank 2 first. Needs
+    // ctx()->Overlay.SetEntityScanFlags(EntityScan::StashObjects) (by this or
+    // another plugin): std::nullopt while nobody requests it, before the host
+    // built the list (the first host tick after the request, loading, not in
+    // game) and on a host older than this call. An empty vector is a real
+    // answer: no stash object in this area.
+    std::optional<std::vector<StashObject>> EnumerateStashObjects() const {
+        if (!HasStashObjects()) return std::nullopt;
+        std::vector<StashObject> objects;
+        const int32_t n = m_host->enumerate_stash_objects(
+            [](const StashObjectAbi* o, void* ud) -> int32_t {
+                if (o) static_cast<std::vector<StashObject>*>(ud)->push_back(StashObject::FromAbi(*o));
+                return 1;
+            }, &objects);
+        if (n < 0) return std::nullopt;
+        return objects;
+    }
+
+    bool HasStashTabs() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, enumerate_stash_tabs) +
+                   sizeof(m_host->enumerate_stash_tabs) && m_host->enumerate_stash_tabs;
+    }
+
+    // The tabs of the OPEN stash panel of `domain`, in tab-list order (see
+    // StashTabList). A tab whose list entry is hidden takes the rect of its
+    // visible button-strip twin when there is one; click CenterX/CenterY of a tab
+    // with OnScreen. Toggle.OnScreen says the host can open a collapsed list.
+    StashTabList EnumerateStashTabs(StashDomain domain) const {
+        StashTabList result;
+        if (!HasStashTabs()) return result;
+        result.Supported = true;
+        StashTabAbi toggle{};
+        result.Status = m_host->enumerate_stash_tabs(static_cast<int32_t>(domain),
+            [](const StashTabAbi* t, void* ud) -> int32_t {
+                if (t) static_cast<std::vector<StashTab>*>(ud)->push_back(StashTab::FromAbi(*t));
+                return 1;
+            }, &result.Tabs, &toggle);
+        result.Toggle = StashTab::FromAbi(toggle);
+        if (result.Status < 0) result.Tabs.clear();
+        return result;
+    }
+
+    bool HasHostAutomationFlag() const {
+        return m_host && m_host->size_bytes >= offsetof(HostAbi, get_host_automation_active) +
+                   sizeof(m_host->get_host_automation_active) && m_host->get_host_automation_active;
+    }
+
+    // True while host automation drives the game's input (crafting, which also
+    // suppresses plugin inventory scans; memory-mode trade and Manual Buy; the
+    // auto-stash trip; trade recovery; the lobby auto-login): a plugin that drives
+    // input should hold still. False on a host older than this call.
+    bool IsHostAutomationActive() const {
+        return HasHostAutomationFlag() && m_host->get_host_automation_active() != 0;
+    }
+};
+
+// Enumerate / look up entities; Watch() keeps a component map fresh across
+// frames. Reached as ctx()->Entities.
+class EntitiesService {
+    const EntitiesServiceAbi* m_abi = nullptr;
+    const HostAbi*         m_host = nullptr;
+public:
+    void Init(const EntitiesServiceAbi* abi, const HostAbi* host) {
+        m_abi = abi;
+        m_host = host;
+    }
+
+    void Enumerate(std::function<bool(const Entity&)> cb) const {
+        if (!m_abi || !m_abi->enumerate) return;
+        struct Ctx {
+            std::function<bool(const Entity&)>* cb;
+            const HostAbi*                   host;
+        };
+        Ctx ctx{ &cb, m_host };
+        m_abi->enumerate(
+            [](const EntityInfoAbi* e, const ComponentAddressesAbi* c, void* ud) -> int32_t {
+                auto* p = static_cast<Ctx*>(ud);
+                return (*p->cb)(Entity::FromAbi(*e, *c, p->host)) ? 1 : 0;
+            },
+            &ctx);
+    }
+
+    Entity GetPlayer() const {
+        if (!m_abi || !m_abi->get_player) return {};
+        EntityInfoAbi e{};
+        ComponentAddressesAbi c{};
+        m_abi->get_player(&e, &c);
+        return Entity::FromAbi(e, c, m_host);
+    }
+
+    std::optional<Entity> FindById(uint32_t id) const {
+        if (!m_abi || !m_abi->find_by_id) return std::nullopt;
+        EntityInfoAbi e{};
+        ComponentAddressesAbi c{};
+        if (!m_abi->find_by_id(id, &e, &c)) return std::nullopt;
+        return Entity::FromAbi(e, c, m_host);
+    }
+
+    void Watch(uint32_t id)   const { if (m_abi && m_abi->watch)   m_abi->watch(id); }
+    void Unwatch(uint32_t id) const { if (m_abi && m_abi->unwatch) m_abi->unwatch(id); }
+
+    bool IsWatched(uint32_t id) const {
+        return m_abi && m_abi->is_watched && m_abi->is_watched(id) != 0;
+    }
+
+    std::optional<ComponentAddresses> GetWatchedComponents(uint32_t id) const {
+        if (!m_abi || !m_abi->get_watched_components) return std::nullopt;
+        ComponentAddressesAbi raw{};
+        if (!m_abi->get_watched_components(id, &raw)) return std::nullopt;
+        return ComponentAddresses::FromAbi(raw);
+    }
+
+    std::optional<Entity> GetWorldItemInner(uintptr_t containerAddr) const {
+        if (!m_host || !m_host->get_world_item_inner || containerAddr == 0)
+            return std::nullopt;
+        EntityInfoAbi e{};
+        ComponentAddressesAbi c{};
+        if (!m_host->get_world_item_inner(containerAddr, &e, &c))
+            return std::nullopt;
+        return Entity::FromAbi(e, c, m_host);
+    }
+};
+
+// Read a single component from its address, or walk the list-valued ones
+// (buffs / active skills / stats / mods). Reached as ctx()->Components.
+class ComponentsService {
+    const ComponentsServiceAbi* m_abi = nullptr;
+    const HostAbi*           m_host = nullptr;
+public:
+    void Init(const ComponentsServiceAbi* abi, const HostAbi* host) {
+        m_abi = abi;
+        m_host = host;
+    }
+
+    Life ReadLife(uintptr_t addr) const {
+        LifeAbi a{};
+        if (m_abi && m_abi->read_life && m_abi->read_life(addr, &a))
+            return Life::FromAbi(a);
+        return {};
+    }
+    Render ReadRender(uintptr_t addr) const {
+        RenderAbi a{};
+        if (m_abi && m_abi->read_render && m_abi->read_render(addr, &a))
+            return Render::FromAbi(a);
+        return {};
+    }
+    Positioned ReadPositioned(uintptr_t addr) const {
+        PositionedAbi a{};
+        if (m_abi && m_abi->read_positioned && m_abi->read_positioned(addr, &a))
+            return Positioned::FromAbi(a);
+        return {};
+    }
+    Targetable ReadTargetable(uintptr_t addr) const {
+        TargetableAbi a{};
+        if (m_abi && m_abi->read_targetable && m_abi->read_targetable(addr, &a))
+            return Targetable::FromAbi(a);
+        return {};
+    }
+    Chest ReadChest(uintptr_t addr) const {
+        ChestAbi a{};
+        if (m_abi && m_abi->read_chest && m_abi->read_chest(addr, &a))
+            return Chest::FromAbi(a);
+        return {};
+    }
+    Shrine ReadShrine(uintptr_t addr) const {
+        ShrineAbi a{};
+        if (m_abi && m_abi->read_shrine && m_abi->read_shrine(addr, &a))
+            return Shrine::FromAbi(a);
+        return {};
+    }
+    Stack ReadStack(uintptr_t addr) const {
+        StackAbi a{};
+        if (m_abi && m_abi->read_stack && m_abi->read_stack(addr, &a))
+            return Stack::FromAbi(a);
+        return {};
+    }
+    Charges ReadCharges(uintptr_t addr) const {
+        ChargesAbi a{};
+        if (m_abi && m_abi->read_charges && m_abi->read_charges(addr, &a))
+            return Charges::FromAbi(a);
+        return {};
+    }
+    Player ReadPlayer(uintptr_t addr) const {
+        PlayerAbi a{};
+        if (m_abi && m_abi->read_player && m_abi->read_player(addr, &a))
+            return Player::FromAbi(a, m_host);
+        return {};
+    }
+    Animated ReadAnimated(uintptr_t addr) const {
+        AnimatedAbi a{};
+        if (m_abi && m_abi->read_animated && m_abi->read_animated(addr, &a))
+            return Animated::FromAbi(a, m_host);
+        return {};
+    }
+    Transitionable ReadTransitionable(uintptr_t addr) const {
+        TransitionableAbi a{};
+        if (m_abi && m_abi->read_transitionable && m_abi->read_transitionable(addr, &a))
+            return Transitionable::FromAbi(a);
+        return {};
+    }
+    TriggerableBlockage ReadTriggerableBlockage(uintptr_t addr) const {
+        TriggerableBlockageAbi a{};
+        if (m_abi && m_abi->read_triggerable_blockage
+            && m_abi->read_triggerable_blockage(addr, &a))
+            return TriggerableBlockage::FromAbi(a);
+        return {};
+    }
+    MinimapIcon ReadMinimapIcon(uintptr_t addr) const {
+        MinimapIconAbi a{};
+        if (m_abi && m_abi->read_minimap_icon && m_abi->read_minimap_icon(addr, &a))
+            return MinimapIcon::FromAbi(a);
+        return {};
+    }
+    StateMachine ReadStateMachine(uintptr_t addr) const {
+        StateMachineAbi a{};
+        if (m_abi && m_abi->read_state_machine && m_abi->read_state_machine(addr, &a))
+            return StateMachine::FromAbi(a);
+        return {};
+    }
+    Base ReadBase(uintptr_t addr) const {
+        BaseAbi a{};
+        if (m_abi && m_abi->read_base && m_abi->read_base(addr, &a))
+            return Base::FromAbi(a, m_host);
+        return {};
+    }
+    Mods ReadMods(uintptr_t addr) const {
+        ModsAbi a{};
+        if (m_abi && m_abi->read_mods && m_abi->read_mods(addr, &a))
+            return Mods::FromAbi(a);
+        return {};
+    }
+    Stats ReadStats(uintptr_t addr) const {
+        StatsAbi a{};
+        if (m_abi && m_abi->read_stats && m_abi->read_stats(addr, &a))
+            return Stats::FromAbi(a);
+        return {};
+    }
+    Buffs ReadBuffs(uintptr_t addr) const {
+        BuffsAbi a{};
+        if (m_abi && m_abi->read_buffs && m_abi->read_buffs(addr, &a))
+            return Buffs::FromAbi(a);
+        return {};
+    }
+    Actor ReadActor(uintptr_t addr) const {
+        ActorAbi a{};
+        if (m_abi && m_abi->read_actor && m_abi->read_actor(addr, &a))
+            return Actor::FromAbi(a, m_host);
+        return {};
+    }
+
+    // Movement route as grid waypoints. Pass the ENTITY address (Entity::Address),
+    // not a component address; empty if the unit isn't moving / not in the snapshot.
+    std::vector<PathNode> ReadPathfinding(uintptr_t entityAddr) const {
+        std::vector<PathNode> out;
+        if (!m_host || !m_host->read_pathfinding || entityAddr == 0) return out;
+        PathfindingAbi a{};
+        if (!m_host->read_pathfinding(entityAddr, &a) || a.valid == 0) return out;
+        int count = a.node_count;
+        if (count < 0) count = 0;
+        if (count > 64) count = 64;
+        out.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i)
+            out.push_back(PathNode{ a.nodes[i].x, a.nodes[i].y });
+        return out;
+    }
+
+    // Current action (flags + target cell). Pass the Actor component address
+    // (Entity::Components.Actor).
+    ActorAction ReadActorAction(uintptr_t actorAddr) const {
+        if (m_host && m_host->read_actor_action && actorAddr != 0) {
+            ActorActionAbi a{};
+            if (m_host->read_actor_action(actorAddr, &a))
+                return ActorAction::FromAbi(a);
+        }
+        return {};
+    }
+    Npc ReadNpc(uintptr_t addr) const {
+        NpcAbi a{};
+        if (m_abi && m_abi->read_npc && m_abi->read_npc(addr, &a))
+            return Npc::FromAbi(a);
+        return {};
+    }
+    DiesAfterTime ReadDiesAfterTime(uintptr_t addr) const {
+        DiesAfterTimeAbi a{};
+        if (m_abi && m_abi->read_dies_after_time && m_abi->read_dies_after_time(addr, &a))
+            return DiesAfterTime::FromAbi(a);
+        return {};
+    }
+
+    std::vector<Buff> EnumerateBuffs(uintptr_t buffsAddr) const {
+        std::vector<Buff> out;
+        if (!m_abi || !m_abi->enumerate_buffs) return out;
+        struct Ctx { std::vector<Buff>* out; const HostAbi* host; };
+        Ctx c{ &out, m_host };
+        m_abi->enumerate_buffs(buffsAddr,
+            [](const BuffAbi* b, void* ud) -> int32_t {
+                auto* p = static_cast<Ctx*>(ud);
+                p->out->push_back(Buff::FromAbi(*b, p->host));
+                return 1;
+            },
+            &c);
+        return out;
+    }
+
+    // Like EnumerateBuffs, but duplicate-named status effects are aggregated
+    // into ONE Buff whose Charges is the summed stack count, matching the
+    // in-game charge-stack icon. Example: Chayula breach charges are stored as
+    // N separate StatusEffect instances of Charges=1 — EnumerateBuffs returns N
+    // rows of "1", while this returns one row of "N". Single-instance buffs
+    // (power/frenzy charges) are identical to EnumerateBuffs. Returns empty if
+    // the host predates this API (it lives on the HostAbi tail; null-checked).
+    std::vector<Buff> EnumerateAggregatedBuffs(uintptr_t buffsAddr) const {
+        std::vector<Buff> out;
+        if (!m_host || !m_host->enumerate_buffs_aggregated) return out;
+        struct Ctx { std::vector<Buff>* out; const HostAbi* host; };
+        Ctx c{ &out, m_host };
+        m_host->enumerate_buffs_aggregated(buffsAddr,
+            [](const BuffAbi* b, void* ud) -> int32_t {
+                auto* p = static_cast<Ctx*>(ud);
+                p->out->push_back(Buff::FromAbi(*b, p->host));
+                return 1;
+            },
+            &c);
+        return out;
+    }
+
+    std::vector<ActiveSkill> EnumerateActiveSkills(uintptr_t actorAddr) const {
+        std::vector<ActiveSkill> out;
+        if (!m_abi || !m_abi->enumerate_active_skills) return out;
+        struct Ctx { std::vector<ActiveSkill>* out; const HostAbi* host; };
+        Ctx c{ &out, m_host };
+        m_abi->enumerate_active_skills(actorAddr,
+            [](const ActiveSkillAbi* s, void* ud) -> int32_t {
+                auto* p = static_cast<Ctx*>(ud);
+                p->out->push_back(ActiveSkill::FromAbi(*s, p->host));
+                return 1;
+            },
+            &c);
+        return out;
+    }
+
+    // One evaluated skill stat (EnumerateSkillStats). StatId is the Stats.dat
+    // ROW INDEX + 1 (the game's runtime stat key — 0 is the "no stat"
+    // sentinel), ascending within a set. Values are raw int32; many are x100
+    // fixed-point. Useful runtime ids: 691 = attacks/s*100, 692 = DPS*100,
+    // 695 = casts/s*100, 1982/1983 = avg damage per hit/use *100, 694 = base
+    // cast time ms, 2079 = "shows average damage instead of DPS" flag.
+    struct SkillStatEntry {
+        int SetIndex = 0;   // groups pairs into the skill's stat sets (emission order)
+        int StatId   = 0;
+        int Value    = 0;
+    };
+
+    // Evaluated per-skill stat sets for ONE active skill. Pass
+    // ActiveSkill::SkillDetailsAddr from an EnumerateActiveSkills result of the
+    // SAME frame (skill addresses go stale across frames/area changes; a stale
+    // address safely returns empty). Works for any actor's skills — including
+    // minions, whose combat blocks carry real aps/dps values. NOTE: the
+    // DPS-family stats are VIRTUAL (engine compute callbacks) — they appear
+    // only where the game itself evaluated them (the character-sheet-selected
+    // skill, minion combat stats); absence means "not evaluated", not zero.
+    // Returns empty if the host predates this API (HostAbi tail; null-checked).
+    std::vector<SkillStatEntry> EnumerateSkillStats(uintptr_t skillDetailsAddr) const {
+        std::vector<SkillStatEntry> out;
+        if (!m_host || !m_host->enumerate_skill_stats) return out;
+        m_host->enumerate_skill_stats(skillDetailsAddr,
+            [](int32_t set, int32_t id, int32_t value, void* ud) -> int32_t {
+                static_cast<std::vector<SkillStatEntry>*>(ud)->push_back({ set, id, value });
+                return 1;
+            },
+            &out);
+        return out;
+    }
+
+    struct StatEntry {
+        int        Key = 0;
+        int        Value = 0;
+        StatSource Source = StatSource::Items;
+    };
+    std::vector<StatEntry> EnumerateStats(uintptr_t statsAddr) const {
+        std::vector<StatEntry> out;
+        if (!m_abi || !m_abi->enumerate_stats) return out;
+        struct Ctx { std::vector<StatEntry>* out; };
+        Ctx c{ &out };
+        m_abi->enumerate_stats(statsAddr,
+            [](int32_t key, int32_t value, PsdkStatSource src, void* ud) -> int32_t {
+                auto* p = static_cast<Ctx*>(ud);
+                StatEntry e;
+                e.Key    = key;
+                e.Value  = value;
+                e.Source = static_cast<StatSource>(src);
+                p->out->push_back(e);
+                return 1;
+            },
+            &c);
+        return out;
+    }
+
+    std::vector<Mod> EnumerateItemMods(uintptr_t modsAddr) const {
+        std::vector<Mod> out;
+        if (!m_abi || !m_abi->enumerate_item_mods) return out;
+        struct Ctx { std::vector<Mod>* out; const HostAbi* host; };
+        Ctx c{ &out, m_host };
+        m_abi->enumerate_item_mods(modsAddr,
+            [](const ModAbi* m, PsdkModKind kind, void* ud) -> int32_t {
+                auto* p = static_cast<Ctx*>(ud);
+                p->out->push_back(Mod::FromAbi(*m, static_cast<ModKind>(kind), p->host));
+                return 1;
+            },
+            &c);
+        return out;
+    }
+
+    // Enumerate a monster's rolled mods from its ObjectMagicProperties
+    // component address (Entity::Components.OMP). Lets a plugin identify a
+    // monster's modifiers the instant it spawns — before any related buff is
+    // applied. Empty if the unit has no OMP component / no mods. Match on
+    // MonsterMod::Id (most stable), Metadata, or Hash16/Hash32.
+    std::vector<MonsterMod> EnumerateMonsterMods(uintptr_t ompAddr) const {
+        std::vector<MonsterMod> out;
+        if (!m_host || !m_host->enumerate_monster_mods || ompAddr == 0) return out;
+        struct Ctx { std::vector<MonsterMod>* out; const HostAbi* host; };
+        Ctx c{ &out, m_host };
+        m_host->enumerate_monster_mods(ompAddr,
+            [](const MonsterModAbi* m, void* ud) -> int32_t {
+                auto* p = static_cast<Ctx*>(ud);
+                p->out->push_back(MonsterMod::FromAbi(*m, p->host));
+                return 1;
+            },
+            &c);
+        return out;
+    }
+
+    float GetHealthPercent(uintptr_t lifeAddr) const {
+        Life l = ReadLife(lifeAddr);
+        return (l.Valid && l.Health.Total > 0)
+            ? 100.f * (float)l.Health.Current / (float)l.Health.Total : 0.f;
+    }
+    float GetEsPercent(uintptr_t lifeAddr) const {
+        Life l = ReadLife(lifeAddr);
+        return (l.Valid && l.EnergyShield.Total > 0)
+            ? 100.f * (float)l.EnergyShield.Current / (float)l.EnergyShield.Total : 0.f;
+    }
+    float GetManaPercent(uintptr_t lifeAddr) const {
+        Life l = ReadLife(lifeAddr);
+        return (l.Valid && l.Mana.Total > 0)
+            ? 100.f * (float)l.Mana.Current / (float)l.Mana.Total : 0.f;
+    }
+    bool IsAlive(uintptr_t lifeAddr) const {
+        Life l = ReadLife(lifeAddr);
+        return l.Valid && l.Health.Current > 0;
+    }
+    bool GetWorldPosition(uintptr_t renderAddr, float& x, float& y, float& z) const {
+        Render r = ReadRender(renderAddr);
+        if (!r.Valid) return false;
+        x = r.WorldX;
+        y = r.WorldY;
+        z = r.WorldZ;
+        return true;
+    }
+    int GetItemRarity(uintptr_t modsAddr) const {
+        Mods m = ReadMods(modsAddr);
+        return m.Valid ? m.Rarity : 0;
+    }
+    bool IsItemIdentified(uintptr_t modsAddr) const {
+        Mods m = ReadMods(modsAddr);
+        return m.Valid && m.IsIdentified;
+    }
+    int GetStackCount(uintptr_t stackAddr) const {
+        Stack s = ReadStack(stackAddr);
+        return s.Valid ? s.CurrentSize : 0;
+    }
+    std::string GetPlayerName(uintptr_t playerAddr) const {
+        return ReadPlayer(playerAddr).Name;
+    }
+    bool IsChestOpened(uintptr_t chestAddr) const {
+        Chest c = ReadChest(chestAddr);
+        return c.Valid && c.IsOpened;
+    }
+
+    // Read a ground effect from a VisibleServerGroundEffect entity. Pass the
+    // ENTITY address (Entity::Address), NOT a component address — the host
+    // resolves the "GroundEffect" component itself (it is not in the per-entity
+    // component-address table). Returns an invalid GroundEffect if the entity has
+    // no GroundEffect component, or if the host predates this API (it lives on
+    // the HostAbi tail and is null-checked). Distinguish effects via TypeId, e.g.
+    // "ShockedGround" / "IgnitedGround" / "CausticCloud" / "ChilledGround".
+    GroundEffect ReadGroundEffect(uintptr_t entityAddr) const {
+        if (m_host && m_host->read_ground_effect && entityAddr != 0) {
+            GroundEffectAbi a{};
+            if (m_host->read_ground_effect(entityAddr, &a))
+                return GroundEffect::FromAbi(a, m_host);
+        }
+        return {};
+    }
+};
+
+// Inventories, their items, and item-detail lookups. Reached as ctx()->Inventory.
+// Item base defensive values (base, not the computed tooltip total).
+struct ItemBaseStats {
+    bool Valid = false;
+    int Armour = 0, Evasion = 0, EnergyShield = 0, Ward = 0;
+};
+
+class InventoryService {
+    const InventoryServiceAbi* m_abi = nullptr;
+    const HostAbi*          m_host = nullptr;
+public:
+    void Init(const InventoryServiceAbi* abi, const HostAbi* host) {
+        m_abi = abi;
+        m_host = host;
+    }
+
+    void Scan(int inventoryId) const {
+        if (m_abi && m_abi->scan) m_abi->scan(inventoryId);
+    }
+
+    InventorySnapshot ReadSnapshot(int inventoryId) const {
+        InventorySnapshot result;
+        // Do not inspect the tail pointer until its complete byte extent is
+        // present: an older plugin host may end immediately before this field.
+        if (!m_host || m_host->size_bytes < offsetof(HostAbi, read_inventory_snapshot) +
+                sizeof(m_host->read_inventory_snapshot) || !m_host->read_inventory_snapshot)
+            return result;
+        result.Supported = true;
+        InventoryAbi raw{};
+        uint64_t stamp = 0;
+        uint64_t area = 0;
+        struct Ctx { std::vector<InventoryItem> items; const HostAbi* host; } callback{{}, m_host};
+        const int32_t ready = m_host->read_inventory_snapshot(inventoryId, &raw, &stamp, &area,
+            [](const InventoryItemAbi* item, void* userdata) -> int32_t {
+                auto* state = static_cast<Ctx*>(userdata);
+                if (!item) return 0;
+                // Copy strings synchronously while the host retains the exact
+                // publication that owns these item handles.
+                state->items.push_back(InventoryItem::FromAbi(*item, state->host));
+                return 1;
+            }, &callback);
+        if (ready == 1 && stamp != 0 && raw.inventory_id == inventoryId) {
+            result.Ready = true;
+            result.ScanStamp = stamp;
+            result.AreaChangeCounter = area;
+            result.Value = Inventory::FromAbi(raw);
+            result.Value.Items = std::move(callback.items);
+        }
+        return result;
+    }
+
+    Inventory Get(int inventoryId) const {
+        InventoryAbi raw{};
+        if (m_abi && m_abi->get && m_abi->get(inventoryId, &raw)) {
+            Inventory inv = Inventory::FromAbi(raw);
+            inv.Items = GetItems(inventoryId);
+            return inv;
+        }
+        return {};
+    }
+
+    std::vector<InventoryItem> GetItems(int inventoryId) const {
+        std::vector<InventoryItem> out;
+        if (!m_abi || !m_abi->enumerate_items) return out;
+        struct Ctx { std::vector<InventoryItem>* out; const HostAbi* host; };
+        Ctx c{ &out, m_host };
+        m_abi->enumerate_items(inventoryId,
+            [](const InventoryItemAbi* it, void* ud) -> int32_t {
+                auto* p = static_cast<Ctx*>(ud);
+                p->out->push_back(InventoryItem::FromAbi(*it, p->host));
+                return 1;
+            },
+            &c);
+        return out;
+    }
+
+    std::vector<Inventory> GetAll() const {
+        std::vector<Inventory> out;
+        if (!m_abi || !m_abi->enumerate) return out;
+        struct Ctx { std::vector<Inventory>* out; const InventoryService* self; };
+        Ctx c{ &out, this };
+        m_abi->enumerate(
+            [](const InventoryAbi* a, void* ud) -> int32_t {
+                auto* p = static_cast<Ctx*>(ud);
+                Inventory inv = Inventory::FromAbi(*a);
+                inv.Items = p->self->GetItems(a->inventory_id);
+                p->out->push_back(std::move(inv));
+                return 1;
+            },
+            &c);
+        return out;
+    }
+
+    const char* GetName(int inventoryId) const {
+        return (m_abi && m_abi->get_name) ? m_abi->get_name(inventoryId) : "";
+    }
+
+    int ReadItemRarity(uintptr_t entityAddr) const {
+        return (m_abi && m_abi->read_item_rarity) ? m_abi->read_item_rarity(entityAddr) : 0;
+    }
+    int ReadItemStackCount(uintptr_t entityAddr) const {
+        return (m_abi && m_abi->read_item_stack_count)
+            ? m_abi->read_item_stack_count(entityAddr) : 0;
+    }
+
+    // Localized base type / unique name as UTF-8 (host 347+), like InventoryItem.
+    std::string ReadItemBaseTypeName(uintptr_t entityAddr) const {
+        if (!m_abi || !m_abi->read_item_base_type_name) return {};
+        size_t needed = m_abi->read_item_base_type_name(entityAddr, nullptr, 0);
+        if (needed <= 1) return {};
+        std::string s;
+        s.resize(needed - 1);
+        m_abi->read_item_base_type_name(entityAddr, s.data(), needed);
+        return s;
+    }
+
+    std::string ReadItemUniqueName(uintptr_t entityAddr) const {
+        if (!m_abi || !m_abi->read_item_unique_name) return {};
+        size_t needed = m_abi->read_item_unique_name(entityAddr, nullptr, 0);
+        if (needed <= 1) return {};
+        std::string s;
+        s.resize(needed - 1);
+        m_abi->read_item_unique_name(entityAddr, s.data(), needed);
+        return s;
+    }
+
+    std::string ReadItemPath(uintptr_t entityAddr) const {
+        if (!m_abi || !m_abi->read_item_path) return {};
+        size_t needed = m_abi->read_item_path(entityAddr, nullptr, 0);
+        if (needed <= 1) return {};
+        std::string s;
+        s.resize(needed - 1);
+        m_abi->read_item_path(entityAddr, s.data(), needed);
+        return s;
+    }
+
+    ItemMods ReadItemMods(uintptr_t entityAddr) const {
+        ItemMods im{};
+        if (!m_abi || !m_abi->read_item_mods_summary) return im;
+        ItemModsSummaryAbi s{};
+        if (!m_abi->read_item_mods_summary(entityAddr, &s)) return im;
+        im.Rarity          = s.rarity;
+        im.ItemLevel       = s.item_level;
+        im.RequiredLevel   = s.required_level;
+        im.CraftedModCount = s.crafted_mod_count;
+        im.IsIdentified    = s.is_identified  != 0;
+        im.IsCorrupted     = s.is_corrupted   != 0;
+        im.IsSplit         = s.is_split       != 0;
+        im.IsMirrored      = s.is_mirrored    != 0;
+        im.IsRelic         = s.is_relic       != 0;
+        im.IsSynthesised   = s.is_synthesised != 0;
+        im.Valid           = s.valid != 0;
+
+        if (m_abi->enumerate_item_mods_by_entity) {
+            struct Ctx { ItemMods* out; const HostAbi* host; };
+            Ctx c{ &im, m_host };
+            m_abi->enumerate_item_mods_by_entity(entityAddr,
+                [](const ModAbi* mod, PsdkModKind kind, void* ud) -> int32_t {
+                    auto* p = static_cast<Ctx*>(ud);
+                    Mod m = Mod::FromAbi(*mod, static_cast<ModKind>(kind), p->host);
+                    switch (kind) {
+                        case PSDK_MOD_KIND_IMPLICIT:
+                            p->out->ImplicitMods.push_back(std::move(m));
+                            break;
+                        case PSDK_MOD_KIND_EXPLICIT:
+                            p->out->ExplicitMods.push_back(std::move(m));
+                            break;
+                        case PSDK_MOD_KIND_ENCHANT:
+                            p->out->EnchantMods.push_back(std::move(m));
+                            break;
+                        case PSDK_MOD_KIND_HELLSCAPE:
+                            p->out->HellscapeMods.push_back(std::move(m));
+                            break;
+                        case PSDK_MOD_KIND_CRUCIBLE:
+                            p->out->CrucibleMods.push_back(std::move(m));
+                            break;
+                        default:
+                            break;
+                    }
+                    return 1;
+                },
+                &c);
+        }
+        return im;
+    }
+
+    // In-game-style text for a stat key + value(s) via the host .csd formatter
+    // (the same formatting the Debug panel uses), in English. Empty if unavailable.
+    std::string FormatStat(const std::string& statKey, float v0, float v1 = 0.0f) const {
+        if (!m_host || !m_host->format_stat_description) return {};
+        char buf[256];
+        int32_t n = m_host->format_stat_description(statKey.c_str(), v0, v1, buf,
+                                                    static_cast<int32_t>(sizeof(buf)));
+        return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : std::string();
+    }
