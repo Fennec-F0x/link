@@ -69,6 +69,7 @@ namespace Atlas2Plugin {
     struct NodeData {
         int Index = -1;
         uintptr_t Address = 0;
+        uintptr_t ExtraAddress = 0;
         GridPoint GridPosition;
         std::vector<GridPoint> ConnectedGridPositions;
         std::string InternalId;

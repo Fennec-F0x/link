@@ -2,6 +2,7 @@
 #define PLUGIN_EXPORTS
 #endif
 
+#include <functional>
 #include "plugin_sdk/PluginSDK.h"
 #include "plugin_sdk/PluginUi.h"
 #include "plugin_sdk/PluginInfoWindow.h"
@@ -23,6 +24,7 @@ public:
     void SaveSettings() override;
 
 private:
+    int m_activeEditGroupIdx = 0;
     Atlas2Settings m_settings;
     std::map<uint8_t, BiomeInfo> m_biomes;
     std::map<std::string, ContentInfo> m_mapTags;
@@ -238,7 +240,7 @@ void Atlas2PluginImpl::LoadUserSettings() {
 
 void Atlas2PluginImpl::RefreshNodeCache() {
     m_nodeCache.clear();
-    auto nodes = ctx()->Atlas.Nodes(true);
+    auto nodes = ctx()->Atlas.Nodes(PSDK_ATLAS_NODE_RECORD | PSDK_ATLAS_NODE_UISTATE);
     auto conns = ctx()->Atlas.Connections();
 
     std::unordered_map<GridPoint, std::vector<GridPoint>, GridPointHash> adj;
@@ -252,6 +254,7 @@ void Atlas2PluginImpl::RefreshNodeCache() {
     for (size_t i = 0; i < nodes.size(); ++i) {
         const auto& n = nodes[i];
         NodeData nd;
+        nd.ExtraAddress = n.extraAddress;
         nd.Index = static_cast<int>(i);
         nd.Address = n.uiAddress;
         nd.GridPosition = { n.gridX, n.gridY };
@@ -495,22 +498,35 @@ void Atlas2PluginImpl::DrawAtlasOverlay(ImDrawList* dl, float uiScale) {
     auto screenSz = ctx()->Game.GetScreenSize();
     m_ritualHoverGrid.reset();
 
-    static GridPoint viewCenterGrid{ 0, 0 };
-    static bool hasViewCenter = false;
     static ImVec2 prevAnchorScreen{ 0.f, 0.f };
     static GridPoint prevAnchorGrid{ 0, 0 };
     static bool hasPrevAnchor = false;
     bool inspectKey = (GetAsyncKeyState(VK_F9) & 1) != 0;
 
+    std::vector<uintptr_t> addrs;
+    std::vector<size_t> nodeIndices;
+    addrs.reserve(m_nodeCache.size());
+    nodeIndices.reserve(m_nodeCache.size());
+
+    for (size_t i = 0; i < m_nodeCache.size(); ++i) {
+        if (m_nodeCache[i].Address) {
+            addrs.push_back(m_nodeCache[i].Address);
+            nodeIndices.push_back(i);
+        }
+    }
+
+    auto rects = ctx()->Ui.ComputeScreenRects(addrs);
+
+    // Проверка резкого перелёта камеры к персонажу
     if (hasPrevAnchor) {
-        for (const auto& nd : m_nodeCache) {
-            if (nd.GridPosition == prevAnchorGrid && nd.Address) {
-                float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
-                if (ctx()->Ui.ComputeScreenRect(nd.Address, x, y, w, h) && w > 1.f) {
-                    float dx = (x + w * 0.5f) - prevAnchorScreen.x;
-                    float dy = (y + h * 0.5f) - prevAnchorScreen.y;
+        for (size_t i = 0; i < rects.size(); ++i) {
+            const auto& nd = m_nodeCache[nodeIndices[i]];
+            if (nd.GridPosition == prevAnchorGrid) {
+                const auto& r = rects[i];
+                if (r.ok && r.w > 1.f) {
+                    float dx = (r.x + r.w * 0.5f) - prevAnchorScreen.x;
+                    float dy = (r.y + r.h * 0.5f) - prevAnchorScreen.y;
                     if (dx * dx + dy * dy > 180.f * 180.f) {
-                        hasViewCenter = false;
                         hasPrevAnchor = false;
                         return;
                     }
@@ -520,21 +536,20 @@ void Atlas2PluginImpl::DrawAtlasOverlay(ImDrawList* dl, float uiScale) {
         }
     }
 
-    auto tryAddNode = [&](const NodeData& nd) -> bool {
-        if (!nd.Address) return false;
-        float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
-        if (!ctx()->Ui.ComputeScreenRect(nd.Address, x, y, w, h)) return false;
-        if (w <= 1.f || h <= 1.f) return false;
+    hasPrevAnchor = false;
+    for (size_t i = 0; i < rects.size(); ++i) {
+        const auto& r = rects[i];
+        if (!r.ok || r.w <= 1.f || r.h <= 1.f) continue;
 
-        float sx = x + w * 0.5f;
-        float sy = y + h * 0.5f;
+        float sx = r.x + r.w * 0.5f;
+        float sy = r.y + r.h * 0.5f;
         if (sx < -500.f || sx > screenSz.Width + 500.f ||
-            sy < -500.f || sy > screenSz.Height + 500.f) return false;
+            sy < -500.f || sy > screenSz.Height + 500.f) continue;
 
+        const auto& nd = m_nodeCache[nodeIndices[i]];
         centers[nd.GridPosition] = { sx, sy };
-        if (sx >= 0.f && sx <= screenSz.Width && sy >= 0.f && sy <= screenSz.Height) {
-            viewCenterGrid = nd.GridPosition;
-            hasViewCenter = true;
+
+        if (!hasPrevAnchor && sx >= 0.f && sx <= screenSz.Width && sy >= 0.f && sy <= screenSz.Height) {
             prevAnchorGrid = nd.GridPosition;
             prevAnchorScreen = { sx, sy };
             hasPrevAnchor = true;
@@ -543,53 +558,41 @@ void Atlas2PluginImpl::DrawAtlasOverlay(ImDrawList* dl, float uiScale) {
         float distSq = (mouse.x - sx) * (mouse.x - sx) + (mouse.y - sy) * (mouse.y - sy);
         if (distSq <= 45.f * 45.f) {
             m_ritualHoverGrid = nd.GridPosition;
-            if (inspectKey) {
-                inspectKey = false; // логируем ровно один ближайший узел за нажатие
-                std::string dump = "F9 INSPECT: name=" + nd.MapName +
-                    " grid=(" + std::to_string(nd.GridPosition.X) + "," + std::to_string(nd.GridPosition.Y) + ")" +
-                    " biome=" + std::to_string(nd.BiomeId) +
-                    " state=" + std::to_string((int)nd.State) +
-                    " flags=" + std::to_string(nd.Flags) +
-                    " raw=" + (nd.RawContents.empty() ? "-" : nd.RawContents[0]);
-                auto ch1 = ctx()->Ui.GetChildren(nd.Address);
-                if (!ch1.empty()) {
-                    auto ch2 = ctx()->Ui.GetChildren(ch1[0]);
-                    dump += " | ch2=" + std::to_string(ch2.size());
-                    for (size_t i = 0; i < ch2.size() && i < 8; ++i) {
-                        dump += " [" + std::to_string(i) + "]:" + ctx()->Ui.GetStringId(ch2[i]) + "(" + ctx()->Ui.GetText(ch2[i]) + ")";
-                        auto ch3 = ctx()->Ui.GetChildren(ch2[i]);
-                        for (size_t j = 0; j < ch3.size() && j < 4; ++j)
-                            dump += " ->" + ctx()->Ui.GetStringId(ch3[j]) + "(" + ctx()->Ui.GetText(ch3[j]) + ")";
+
+            // Ctrl + ЛКМ: добавить или убрать карту из выбранной кастомной группы
+            if ((ImGui::GetIO().KeyCtrl) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                if (m_activeEditGroupIdx >= 0 && m_activeEditGroupIdx < static_cast<int>(m_settings.MapGroups.size())) {
+                    auto& grp = m_settings.MapGroups[m_activeEditGroupIdx];
+                    if (grp.BuiltInKey.empty() && !nd.MapName.empty()) {
+                        auto it = std::find_if(grp.Maps.begin(), grp.Maps.end(), [&](const std::string& m) {
+                            return EqualsIgnoreCase(m, nd.MapName);
+                            });
+                        if (it != grp.Maps.end()) grp.Maps.erase(it);
+                        else grp.Maps.push_back(nd.MapName);
+                        SaveSettings();
                     }
                 }
-
-                ctx()->Log.Info(dump.c_str());
             }
-        }
-        return true;
-        };
 
-    bool foundNear = false;
-    if (hasViewCenter) {
-        for (const auto& nd : m_nodeCache) {
-            if (std::abs(nd.GridPosition.X - viewCenterGrid.X) <= 65 &&
-                std::abs(nd.GridPosition.Y - viewCenterGrid.Y) <= 65) {
-                if (tryAddNode(nd)) foundNear = true;
-            }
-        }
-    }
-
-    if (!foundNear) {
-        hasViewCenter = false;
-        for (size_t i = 0; i < m_nodeCache.size(); i += 8) {
-            if (tryAddNode(m_nodeCache[i])) break;
-        }
-        if (hasViewCenter) {
-            for (const auto& nd : m_nodeCache) {
-                if (std::abs(nd.GridPosition.X - viewCenterGrid.X) <= 65 &&
-                    std::abs(nd.GridPosition.Y - viewCenterGrid.Y) <= 65) {
-                    tryAddNode(nd);
+            if (inspectKey) {
+                inspectKey = false;
+                std::string dump = "F9 INSPECT: name=" + nd.MapName +
+                    " state=" + std::to_string((int)nd.State) +
+                    " flags=" + std::to_string(nd.Flags);
+                for (uintptr_t ch : ctx()->Ui.GetChildren(nd.Address)) {
+                    std::string cn = ctx()->Ui.GetControlName(ch);
+                    if (cn == "content_stack_layout") {
+                        auto icons = ctx()->Ui.GetChildren(ch);
+                        dump += " | icons_cnt=" + std::to_string(icons.size());
+                        for (size_t ii = 0; ii < icons.size(); ++ii) {
+                            auto u = ctx()->Ui.Read(icons[ii]);
+                            dump += " [" + std::to_string(ii) + " vis=" + std::to_string(u.IsVisible) +
+                                " cn=" + ctx()->Ui.GetControlName(icons[ii]) +
+                                " sid=" + ctx()->Ui.GetStringId(icons[ii]) + "]";
+                        }
+                    }
                 }
+                ctx()->Log.Info(dump.c_str());
             }
         }
     }
@@ -650,9 +653,11 @@ void Atlas2PluginImpl::DrawAtlasOverlay(ImDrawList* dl, float uiScale) {
         }
         if (!matchesSearch) continue;
 
-        bool completed = (nd.Flags & 0x10u) != 0;
-        bool accessible = !completed && ((nd.Marker & 1u) != 0);
+        int st = static_cast<int>(nd.State);
+        bool completed = (st == 4) || ((nd.Flags & 0x10u) != 0 && nd.Marker != 0);
+        bool accessible = !completed && ((st == 2) || ((nd.Marker & 1u) != 0));
         bool notAccessible = !completed && !accessible;
+
 
 
         const MapGroupSettings* matchedGroup = nullptr;
@@ -779,6 +784,168 @@ void Atlas2PluginImpl::DrawSettings() {
     ImGui::SliderFloat2("Layout Nudge (px)", &m_settings.AnchorNudge.x, -60.f, 60.f, "%.1f");
     ImGui::SliderFloat("Scale Multiplier", &m_settings.ScaleMultiplier, 0.5f, 3.0f, "%.2f");
     EndCard();
+
+    ImGui::Spacing();
+    BeginCard("##biomes");
+    Heading(nullptr, "Biome Borders & Colors", "Customize border color, alpha and visibility per biome.");
+    if (SubtleButton("Reset Biome Colors")) {
+        m_settings.BiomeOverrides.clear();
+        LoadBiomeMap();
+    }
+    ImGui::Spacing();
+    for (auto& [id, bio] : m_biomes) {
+        ImGui::PushID(static_cast<int>(id));
+        bool changed = false;
+        if (ImGui::Checkbox("##show", &bio.Show)) {
+            m_settings.BiomeOverrides[id].Show = bio.Show;
+            changed = true;
+        }
+        ImGui::SameLine();
+        if (Swatch("##col", bio.BorderColor)) {
+            m_settings.BiomeOverrides[id].BorderColor = bio.BorderColor;
+            changed = true;
+        }
+        ImGui::SameLine();
+        std::string lbl = bio.Label.empty() ? ("Biome #" + std::to_string(id)) : (bio.Label + " (#" + std::to_string(id) + ")");
+        ImGui::TextUnformatted(lbl.c_str());
+        if (changed) SaveSettings();
+        ImGui::PopID();
+    }
+    EndCard();
+
+    ImGui::Spacing();
+    BeginCard("##groups");
+    Heading(nullptr, "Map Groups & Auto-Pathing", "Highlight map lists and draw shortest BFS paths. Hold Ctrl + Left Click on an atlas map to toggle it in the selected group.");
+
+    if (SubtleButton("+ Add Custom Group")) {
+        MapGroupSettings g;
+        g.Name = "Custom Group " + std::to_string(m_settings.MapGroups.size() + 1);
+        g.Enabled = true;
+        g.DrawPath = true;
+        g.MaxHops = 5;
+        g.BackgroundColor = IM_COL32(30, 80, 140, 220);
+        g.TextColor = IM_COL32(255, 255, 255, 255);
+        m_settings.MapGroups.push_back(std::move(g));
+        m_activeEditGroupIdx = static_cast<int>(m_settings.MapGroups.size()) - 1;
+        SaveSettings();
+    }
+    ImGui::Spacing();
+
+    int removeGroupIdx = -1;
+    for (int gi = 0; gi < static_cast<int>(m_settings.MapGroups.size()); ++gi) {
+        auto& grp = m_settings.MapGroups[gi];
+        ImGui::PushID(gi);
+        bool grpChanged = false;
+
+        if (ImGui::Checkbox("##en", &grp.Enabled)) grpChanged = true;
+        ImGui::SameLine();
+        if (Swatch("##bg", grp.BackgroundColor)) grpChanged = true;
+        ImGui::SameLine();
+        if (Swatch("##fg", grp.TextColor)) grpChanged = true;
+        ImGui::SameLine();
+
+        bool isSelected = (m_activeEditGroupIdx == gi);
+        std::string header = grp.Name + (isSelected ? " [Active Ctrl+Click]" : "");
+        if (ImGui::Selectable(header.c_str(), isSelected, 0, ImVec2(220.f, 0.f))) {
+            m_activeEditGroupIdx = gi;
+        }
+        ImGui::SameLine();
+        if (ImGui::Checkbox("Path##path", &grp.DrawPath)) grpChanged = true;
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(70.f);
+        if (ImGui::SliderInt("Hops##hops", &grp.MaxHops, 1, 15)) grpChanged = true;
+
+        if (grp.BuiltInKey.empty()) {
+            ImGui::SameLine();
+            if (SubtleButton("X##del")) removeGroupIdx = gi;
+        }
+
+        if (isSelected) {
+            ImGui::Indent(16.f);
+            if (grp.BuiltInKey.empty()) {
+                ImGui::SetNextItemWidth(220.f);
+                if (InputString("##gname", "Group Name", grp.Name)) grpChanged = true;
+                // Редактирование списка карт в группе через запятую
+                std::string joined;
+                for (size_t mi = 0; mi < grp.Maps.size(); ++mi) {
+                    if (mi > 0) joined += ", ";
+                    joined += grp.Maps[mi];
+                }
+                ImGui::SetNextItemWidth(-1.f);
+                if (InputString("##gmaps", "Maps (comma-separated, or Ctrl+Click on Atlas)", joined)) {
+                    grp.Maps.clear();
+                    size_t pos = 0;
+                    while (pos < joined.size()) {
+                        size_t comma = joined.find(',', pos);
+                        std::string item = (comma == std::string::npos) ? joined.substr(pos) : joined.substr(pos, comma - pos);
+                        size_t b = item.find_first_not_of(" \t\r\n");
+                        size_t e = item.find_last_not_of(" \t\r\n");
+                        if (b != std::string::npos && e != std::string::npos)
+                            grp.Maps.push_back(item.substr(b, e - b + 1));
+                        if (comma == std::string::npos) break;
+                        pos = comma + 1;
+                    }
+                    grpChanged = true;
+                }
+            }
+            else {
+                Hint("Built-in group (driven by Search bar or special atlas nodes).");
+            }
+            ImGui::Unindent(16.f);
+        }
+
+        if (grpChanged) SaveSettings();
+        ImGui::PopID();
+    }
+    if (removeGroupIdx >= 0 && removeGroupIdx < static_cast<int>(m_settings.MapGroups.size())) {
+        m_settings.MapGroups.erase(m_settings.MapGroups.begin() + removeGroupIdx);
+        if (m_activeEditGroupIdx >= static_cast<int>(m_settings.MapGroups.size()))
+            m_activeEditGroupIdx = 0;
+        SaveSettings();
+    }
+    EndCard();
+
+    ImGui::Spacing();
+    BeginCard("##ritual_weights");
+    Heading(nullptr, "Ritual Reward Weights (Head of the King)", "Higher score prioritizes chains containing matching foretold rewards.");
+    static char newWeightName[64] = "";
+    static int newWeightScore = 100;
+    ImGui::SetNextItemWidth(180.f);
+    ImGui::InputTextWithHint("##wname", "Reward keyword (e.g. Omen)", newWeightName, sizeof(newWeightName));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(90.f);
+    ImGui::InputInt("##wscore", &newWeightScore, 10, 50);
+    ImGui::SameLine();
+    if (SubtleButton("Add##wadd") && newWeightName[0] != '\0') {
+        m_ritualPlanner.SetCustomWeight(newWeightName, newWeightScore);
+        newWeightName[0] = '\0';
+        SaveSettings();
+    }
+    ImGui::Spacing();
+    int removeWeightIdx = -1;
+    auto& weights = m_ritualPlanner.GetRewardWeightsMutable();
+    for (int wi = 0; wi < static_cast<int>(weights.size()); ++wi) {
+        ImGui::PushID(wi);
+        ImGui::SetNextItemWidth(180.f);
+        ImGui::TextUnformatted(weights[wi].first.c_str());
+        ImGui::SameLine(200.f);
+        ImGui::SetNextItemWidth(110.f);
+        if (ImGui::InputInt("##sc", &weights[wi].second, 10, 50)) {
+            m_ritualPlanner.InvalidateCache();
+            SaveSettings();
+        }
+        ImGui::SameLine();
+        if (SubtleButton("X##wdel")) removeWeightIdx = wi;
+        ImGui::PopID();
+    }
+    if (removeWeightIdx >= 0 && removeWeightIdx < static_cast<int>(weights.size())) {
+        weights.erase(weights.begin() + removeWeightIdx);
+        m_ritualPlanner.InvalidateCache();
+        SaveSettings();
+    }
+    EndCard();
+
+
 }
 
 #include "Atlas2Ritual.cpp"
