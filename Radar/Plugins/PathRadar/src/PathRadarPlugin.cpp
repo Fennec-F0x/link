@@ -343,6 +343,8 @@ public:
     void OnDisable() override {
         WaitForWorker();
         m_mapTexture.Release();
+        m_lastHeightPtr = nullptr;
+        m_lastWorldToGrid = 0.0f;
         m_atlas.Release();
         m_walkGrid = {};
         m_heightGrid = {};
@@ -358,6 +360,10 @@ private:
 
     std::vector<PathTarget> m_cachedTgtTargets;
     bool m_tgtCachedForArea = false;
+
+    bool m_mapBuiltWithTransform = false;
+    const float* m_lastHeightPtr = nullptr;
+    float m_lastWorldToGrid = 0.0f;
 
 
     void WaitForWorker() {
@@ -558,6 +564,8 @@ private:
         return targets;
 
 
+
+        // Collect TGT locations (Boss Arenas, Stairs, Important campaign/map POIs)
         std::unordered_map<std::string, int> tgtCounters;
         ctx()->Terrain.EnumerateTgtLocations([&](const PluginSDK::TgtLocation& loc) {
             std::string label;
@@ -615,7 +623,6 @@ private:
     return;
 }
 
-
         if (m_workerThread.joinable()) {
             m_workerThread.join();
         }
@@ -632,6 +639,7 @@ private:
             std::lock_guard<std::mutex> lock(m_cacheMutex);
             prevCopy = m_pathCache;
         }
+
 
         const int segments = forceFull ? 0 : 4;
         m_workerRunning.store(true);
@@ -680,7 +688,9 @@ public:
             WaitForWorker();
             m_lastAreaHash = snap.CurrentAreaHash;
             m_lastAreaId = areaId;
-
+            m_lastHeightPtr = nullptr;
+            m_mapBuiltWithTransform = false;
+            m_lastWorldToGrid = 0.0f;
             m_mapTexture.Release();
             m_walkGrid = {};
             m_heightGrid = {};
@@ -710,19 +720,53 @@ public:
             return;
         }
 
-        if (curWalk.Data() != m_walkGrid.Data()) {
+        const bool hasTransform = snap.LargeMap.IsVisible && (snap.LargeMap.Zoom > 0.001f);
+        const bool gridChanged = (curWalk.Data() != m_walkGrid.Data()) ||
+            (curHeight.Data() != m_lastHeightPtr) ||
+            (std::abs(snap.WorldToGridConvertor - m_lastWorldToGrid) > 0.001f) ||
+            (m_settings.DrawMapBorder && !m_mapBuiltWithTransform && hasTransform);
+
+        if (gridChanged) {
             WaitForWorker();
             m_walkGrid = std::move(curWalk);
             m_heightGrid = std::move(curHeight);
+            m_lastHeightPtr = m_heightGrid.Data();
+            m_lastWorldToGrid = snap.WorldToGridConvertor;
             m_tgtCachedForArea = false;
             m_cachedTgtTargets.clear();
             if (m_settings.DrawMapBorder && ctx()->D3DDevice) {
+                float hScaleX = 0.0f;
+                float hScaleY = 0.0f;
+                float sx0 = 0.0f, sy0 = 0.0f;
+                float sxX = 0.0f, syX = 0.0f;
+                float sxY = 0.0f, syY = 0.0f;
+                float sxZ = 0.0f, syZ = 0.0f;
+
+                if (ctx()->Render.GridToLargeMap(0.0f, 0.0f, 0.0f, sx0, sy0) &&
+                    ctx()->Render.GridToLargeMap(1.0f, 0.0f, 0.0f, sxX, syX) &&
+                    ctx()->Render.GridToLargeMap(0.0f, 1.0f, 0.0f, sxY, syY) &&
+                    ctx()->Render.GridToLargeMap(0.0f, 0.0f, 100.0f, sxZ, syZ)) {
+                    const float ax = sxX - sx0;
+                    const float ay = syX - sy0;
+                    const float bx = sxY - sx0;
+                    const float by = syY - sy0;
+                    const float dzx = sxZ - sx0;
+                    const float dzy = syZ - sy0;
+                    const float det = ax * by - ay * bx;
+                    if (std::abs(det) > 1e-6f) {
+                        hScaleX = ((dzx * by - dzy * bx) / det) / 200.0f;
+                        hScaleY = ((ax * dzy - ay * dzx) / det) / 200.0f;
+                    }
+                }
+
                 m_mapTexture.Build(
                     static_cast<ID3D11Device*>(ctx()->D3DDevice),
                     m_walkGrid,
                     m_heightGrid,
-                    snap.WorldToGridConvertor,
+                    hScaleX,
+                    hScaleY,
                     m_settings.GetBorderColorU32());
+                m_mapBuiltWithTransform = hasTransform;
             }
             else {
                 m_mapTexture.Release();
@@ -731,13 +775,16 @@ public:
 
 
 
+
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
+
 
         if (!snap.LargeMap.IsVisible ||
             !snap.GameWindowForeground ||
             snap.IsSkillTreeVisible ||
             snap.IsPaused ||
+         // m_isPanelBlocking ||
             ctx()->Game.IsMenuVisible()) {
             return;
         }
@@ -747,6 +794,7 @@ public:
 
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
 
+        // 1. Draw single DirectX 11 border texture on the large map
         if (m_settings.DrawMapBorder && m_mapTexture.GetSRV()) {
             const float w = static_cast<float>(m_mapTexture.Width());
             const float h = static_cast<float>(m_mapTexture.Height());
@@ -760,7 +808,6 @@ public:
                     ImVec2(x1, y1), ImVec2(x2, y2), ImVec2(x3, y3), ImVec2(x4, y4));
             }
         }
-
 
         DoorOverrideSet doors;
         std::vector<PathTarget> allTargets = CollectTargets(snap, areaId, doors);
@@ -823,6 +870,7 @@ public:
                     continue;
                 }
 
+                // Отрисовка иконки из атласа icons.png
                 if (m_settings.ShowMechanicIcons && t.icon && m_atlas.IsLoaded()) {
                     const float halfSize = t.icon->scale * m_settings.IconScaleMultiplier * 0.5f;
                     if (halfSize > 0.5f) {
@@ -879,6 +927,7 @@ public:
             }
         }
 
+// Отрисовка обычных, магических и редких монстров в заданном радиусе
         if ((m_settings.ShowNormalMonsters || m_settings.ShowMagicMonsters || m_settings.ShowRareMonsters) &&
             m_atlas.IsLoaded()) {
             const AtlasIcon* icNorm = m_settings.ShowNormalMonsters ? m_atlas.Find("mon_normal") : nullptr;
