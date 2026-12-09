@@ -1,0 +1,3 @@
+https://github.com/Fennec-F0x/link/blob/main/PickupHelper/Plugins/PickupHelper/src/ItemClassifier.h
+https://github.com/Fennec-F0x/link/blob/main/PickupHelper/Plugins/PickupHelper/src/PickupHelperSettings.h
+https://github.com/Fennec-F0x/link/blob/main/PickupHelper/Plugins/PickupHelper/src/PickupHelper.cpp
