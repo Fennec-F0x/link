@@ -2,12 +2,9 @@
 
 #include "../../../POEFixer/plugin_sdk/PluginSDK.h"
 #include "../../../POEFixer/imgui/imgui.h"
-//#include "../../../POEFixer/imgui/IconsFontAwesome6.h"
-//#include "../../../POEFixer/plugin_sdk/PluginUi.h"
 #include "lang_en.generated.h"
 #include "MapTexture.h"
 #include "Pathfinder.h"
-//#include <functional>
 #include "IconAtlas.h"
 
 #include <atomic>
@@ -561,8 +558,6 @@ private:
         return targets;
 
 
-
-        // Collect TGT locations (Boss Arenas, Stairs, Important campaign/map POIs)
         std::unordered_map<std::string, int> tgtCounters;
         ctx()->Terrain.EnumerateTgtLocations([&](const PluginSDK::TgtLocation& loc) {
             std::string label;
@@ -620,11 +615,6 @@ private:
     return;
 }
 
-			/*
-        if (m_workerRunning.load() || !m_walkGrid.IsValid()) {
-            return;
-        }
-		*/
 
         if (m_workerThread.joinable()) {
             m_workerThread.join();
@@ -643,8 +633,6 @@ private:
             prevCopy = m_pathCache;
         }
 
-        //Обрыв линий после достижения точек интереса
-        //const int segments = 0;
         const int segments = forceFull ? 0 : 4;
         m_workerRunning.store(true);
 
@@ -679,6 +667,13 @@ public:
         if (snap.State != PluginSDK::GameState::InGame) {
             return;
         }
+
+        if (!m_atlas.IsLoaded() && ctx()->D3DDevice) {
+            m_atlas.LoadFromFile(
+                static_cast<ID3D11Device*>(ctx()->D3DDevice),
+                DirectoryPath() / "icons.png");
+        }
+
 
         const std::string areaId = ctx()->Game.GetAreaId();
         if (snap.CurrentAreaHash != m_lastAreaHash || areaId != m_lastAreaId) {
@@ -719,6 +714,8 @@ public:
             WaitForWorker();
             m_walkGrid = std::move(curWalk);
             m_heightGrid = std::move(curHeight);
+            m_tgtCachedForArea = false;
+            m_cachedTgtTargets.clear();
             if (m_settings.DrawMapBorder && ctx()->D3DDevice) {
                 m_mapTexture.Build(
                     static_cast<ID3D11Device*>(ctx()->D3DDevice),
@@ -734,31 +731,13 @@ public:
 
 
 
-    //fullscreenpanels check to hide overlay
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
- /*
-        if (nowMs >= m_nextUiCheckMs) {
-            m_nextUiCheckMs = nowMs + 120; // Проверяем UI ~8 раз в секунду
-            const auto uiRoot = ctx()->Ui.GetGameUiRoot();
-            auto checkPanel = [&](const char* id) -> bool {
-                if (!uiRoot) return false;
-                const auto addr = ctx()->Ui.FindPanelByStringId(uiRoot, id);
-                return addr != 0 && ctx()->Ui.IsVisible(addr);
-                };
-
-            m_isPanelBlocking =
-                checkPanel("Teleport") ||
-                checkPanel("Quest");
-
-        }
-*/
 
         if (!snap.LargeMap.IsVisible ||
             !snap.GameWindowForeground ||
             snap.IsSkillTreeVisible ||
             snap.IsPaused ||
-         // m_isPanelBlocking ||
             ctx()->Game.IsMenuVisible()) {
             return;
         }
@@ -768,7 +747,6 @@ public:
 
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
 
-        // 1. Draw single DirectX 11 border texture on the large map
         if (m_settings.DrawMapBorder && m_mapTexture.GetSRV()) {
             const float w = static_cast<float>(m_mapTexture.Width());
             const float h = static_cast<float>(m_mapTexture.Height());
@@ -783,9 +761,6 @@ public:
             }
         }
 
-        //if (!m_settings.ShowPaths) {
-        //    return;
-        //}
 
         DoorOverrideSet doors;
         std::vector<PathTarget> allTargets = CollectTargets(snap, areaId, doors);
@@ -808,117 +783,102 @@ public:
             activeTargets.push_back(std::move(t));
         }
 
+        if (!activeTargets.empty()) {
+            const float movedDx = playerPos.x - m_lastPathfindPos.x;
+            const float movedDy = playerPos.y - m_lastPathfindPos.y;
+            const float movedDistSq = (movedDx * movedDx) + (movedDy * movedDy);
+            const bool targetsChanged = (activeTargets.size() != m_lastTargetCount);
 
-
-        if (activeTargets.empty()) {
-            return;
-        }
-        /*
-        bool forceFull = nowMs >= m_nextFullRecomputeMs;
-        if (forceFull) {
-            m_nextFullRecomputeMs = nowMs + 2500;
-        }
-        if (forceFull || nowMs >= m_nextRecomputeMs) {
-            m_nextRecomputeMs = nowMs + 350;
-            TriggerAsyncPathfind(playerPos, activeTargets, doors, forceFull);
-        }
-        */
-        const float movedDx = playerPos.x - m_lastPathfindPos.x;
-        const float movedDy = playerPos.y - m_lastPathfindPos.y;
-        const float movedDistSq = (movedDx * movedDx) + (movedDy * movedDy);
-        const bool targetsChanged = (activeTargets.size() != m_lastTargetCount);
-
-        if (movedDistSq >= 16.0f || targetsChanged) { // Пересчёт только при сдвиге >= 4 клеток
-            const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            bool forceFull = targetsChanged || (nowMs >= m_nextFullRecomputeMs);
-            if (forceFull) {
-                m_nextFullRecomputeMs = nowMs + 2500;
-            }
-            if (forceFull || nowMs >= m_nextRecomputeMs) {
-                m_nextRecomputeMs = nowMs + 350;
-                m_lastPathfindPos = playerPos;
-                m_lastTargetCount = activeTargets.size();
-                TriggerAsyncPathfind(playerPos, activeTargets, doors, forceFull);
-            }
-        }
-
-        float playerSx = 0.0f, playerSy = 0.0f;
-        const bool hasPlayerScreen = ctx()->Render.GridToLargeMap(
-            playerPos.x, playerPos.y, snap.Player.TerrainHeight, playerSx, playerSy);
-
-        WalkGridView view{ m_walkGrid.Data(), m_walkGrid.SizeBytes(),
-                           m_walkGrid.Width(), m_walkGrid.Height(), m_walkGrid.Width() / 2 };
-
-        std::unordered_map<std::string, std::vector<GridPos>> cacheCopy;
-        {
-            std::lock_guard<std::mutex> lock(m_cacheMutex);
-            cacheCopy = m_pathCache;
-        }
-
-        for (const auto& t : activeTargets) {
-            float targetSx = 0.0f, targetSy = 0.0f;
-            if (!ctx()->Render.GridToLargeMap(t.pos.x, t.pos.y, t.height, targetSx, targetSy)) {
-                continue;
-            }
-
-            // Отрисовка иконки из атласа icons.png
-            if (m_settings.ShowMechanicIcons && t.icon && m_atlas.IsLoaded()) {
-                const float halfSize = t.icon->scale * m_settings.IconScaleMultiplier * 0.5f;
-                if (halfSize > 0.5f) {
-                    dl->AddImage(
-                        reinterpret_cast<ImTextureID>(m_atlas.GetSRV()),
-                        ImVec2(targetSx - halfSize, targetSy - halfSize),
-                        ImVec2(targetSx + halfSize, targetSy + halfSize),
-                        t.icon->uv0,
-                        t.icon->uv1);
+            if (movedDistSq >= 16.0f || targetsChanged) { // Пересчёт только при сдвиге >= 4 клеток
+                const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                bool forceFull = targetsChanged || (nowMs >= m_nextFullRecomputeMs);
+                if (forceFull) {
+                    m_nextFullRecomputeMs = nowMs + 2500;
+                }
+                if (forceFull || nowMs >= m_nextRecomputeMs) {
+                    m_nextRecomputeMs = nowMs + 350;
+                    m_lastPathfindPos = playerPos;
+                    m_lastTargetCount = activeTargets.size();
+                    TriggerAsyncPathfind(playerPos, activeTargets, doors, forceFull);
                 }
             }
 
-            if (m_settings.ShowTgtLabels && !t.label.empty()) {
-                const float offsetX = (t.icon && m_settings.ShowMechanicIcons)
-                    ? (t.icon->scale * m_settings.IconScaleMultiplier * 0.5f + 4.0f)
-                    : 6.0f;
-                const ImVec2 txtPos(targetSx + offsetX, targetSy - 6.0f);
-                dl->AddText(ImVec2(txtPos.x + 1.0f, txtPos.y + 1.0f), IM_COL32(0, 0, 0, 220), t.label.c_str());
-                dl->AddText(txtPos, t.color, t.label.c_str());
+            float playerSx = 0.0f, playerSy = 0.0f;
+            const bool hasPlayerScreen = ctx()->Render.GridToLargeMap(
+                playerPos.x, playerPos.y, snap.Player.TerrainHeight, playerSx, playerSy);
+
+            WalkGridView view{ m_walkGrid.Data(), m_walkGrid.SizeBytes(),
+                               m_walkGrid.Width(), m_walkGrid.Height(), m_walkGrid.Width() / 2 };
+
+            std::unordered_map<std::string, std::vector<GridPos>> cacheCopy;
+            {
+                std::lock_guard<std::mutex> lock(m_cacheMutex);
+                cacheCopy = m_pathCache;
             }
 
-            if (!m_settings.ShowPaths || !t.drawPath) {
-                continue;
-            }
+            for (const auto& t : activeTargets) {
+                float targetSx = 0.0f, targetSy = 0.0f;
+                if (!ctx()->Render.GridToLargeMap(t.pos.x, t.pos.y, t.height, targetSx, targetSy)) {
+                    continue;
+                }
 
-            if (m_settings.ShowStraightLine && hasPlayerScreen) {
-                const bool clear = Pathfinder::CheckLineClear(view, playerPos, t.pos, &doors);
-                const ImU32 lineCol = clear ? IM_COL32(0, 255, 0, 220) : IM_COL32(255, 60, 60, 220);
-                dl->AddLine(ImVec2(playerSx, playerSy), ImVec2(targetSx, targetSy), lineCol, m_settings.LineThickness);
-            }
+                if (m_settings.ShowMechanicIcons && t.icon && m_atlas.IsLoaded()) {
+                    const float halfSize = t.icon->scale * m_settings.IconScaleMultiplier * 0.5f;
+                    if (halfSize > 0.5f) {
+                        dl->AddImage(
+                            reinterpret_cast<ImTextureID>(m_atlas.GetSRV()),
+                            ImVec2(targetSx - halfSize, targetSy - halfSize),
+                            ImVec2(targetSx + halfSize, targetSy + halfSize),
+                            t.icon->uv0,
+                            t.icon->uv1);
+                    }
+                }
 
-            if (m_settings.ShowSmoothPath) {
-                auto it = cacheCopy.find(t.key);
-                if (it != cacheCopy.end() && it->second.size() > 1) {
-                    ImVec2 prevPt(playerSx, playerSy);
-                    bool prevValid = hasPlayerScreen;
-                    for (size_t i = 1; i < it->second.size(); ++i) {
-                        const GridPos& gp = it->second[i];
-                        const float z = FastGetHeight(gp.x, gp.y);
-                        float sx = 0.0f, sy = 0.0f;
-                        if (ctx()->Render.GridToLargeMap(gp.x, gp.y, z, sx, sy)) {
-                            if (prevValid) {
-                                dl->AddLine(prevPt, ImVec2(sx, sy), t.color, m_settings.LineThickness + 1.0f);
+                if (m_settings.ShowTgtLabels && !t.label.empty()) {
+                    const float offsetX = (t.icon && m_settings.ShowMechanicIcons)
+                        ? (t.icon->scale * m_settings.IconScaleMultiplier * 0.5f + 4.0f)
+                        : 6.0f;
+                    const ImVec2 txtPos(targetSx + offsetX, targetSy - 6.0f);
+                    dl->AddText(ImVec2(txtPos.x + 1.0f, txtPos.y + 1.0f), IM_COL32(0, 0, 0, 220), t.label.c_str());
+                    dl->AddText(txtPos, t.color, t.label.c_str());
+                }
+
+                if (!m_settings.ShowPaths || !t.drawPath) {
+                    continue;
+                }
+
+                if (m_settings.ShowStraightLine && hasPlayerScreen) {
+                    const bool clear = Pathfinder::CheckLineClear(view, playerPos, t.pos, &doors);
+                    const ImU32 lineCol = clear ? IM_COL32(0, 255, 0, 220) : IM_COL32(255, 60, 60, 220);
+                    dl->AddLine(ImVec2(playerSx, playerSy), ImVec2(targetSx, targetSy), lineCol, m_settings.LineThickness);
+                }
+
+                if (m_settings.ShowSmoothPath) {
+                    auto it = cacheCopy.find(t.key);
+                    if (it != cacheCopy.end() && it->second.size() > 1) {
+                        ImVec2 prevPt(playerSx, playerSy);
+                        bool prevValid = hasPlayerScreen;
+                        for (size_t i = 1; i < it->second.size(); ++i) {
+                            const GridPos& gp = it->second[i];
+                            const float z = FastGetHeight(gp.x, gp.y);
+                            float sx = 0.0f, sy = 0.0f;
+                            if (ctx()->Render.GridToLargeMap(gp.x, gp.y, z, sx, sy)) {
+                                if (prevValid) {
+                                    dl->AddLine(prevPt, ImVec2(sx, sy), t.color, m_settings.LineThickness + 1.0f);
+                                }
+                                prevPt = ImVec2(sx, sy);
+                                prevValid = true;
                             }
-                            prevPt = ImVec2(sx, sy);
-                            prevValid = true;
-                        }
-                        else {
-                            prevValid = false;
+                            else {
+                                prevValid = false;
+                            }
                         }
                     }
                 }
             }
         }
 
-// Отрисовка обычных, магических и редких монстров в заданном радиусе
         if ((m_settings.ShowNormalMonsters || m_settings.ShowMagicMonsters || m_settings.ShowRareMonsters) &&
             m_atlas.IsLoaded()) {
             const AtlasIcon* icNorm = m_settings.ShowNormalMonsters ? m_atlas.Find("mon_normal") : nullptr;
@@ -948,65 +908,6 @@ public:
             }
         }
     } 
-
-
-/*
-    void DrawSettings() override {
-        if (ctx()->ImGuiContext) {
-            ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
-        }
-
-        using namespace PluginUi;
-        using namespace PluginSDK;
-
-        BeginCard("##map_card");
-		//nullptr => ICON_FA_MAP
-        Heading(nullptr, I18n::Tr("sec_map"), I18n::Tr("sec_map_help"));
-        if (Check(I18n::Tr("chk_draw_map"), "drawMap", &m_settings.DrawMapBorder, I18n::Tr("tip_draw_map"))) {
-            m_walkGrid = {};
-        }
-        ImGui::BeginDisabled(!m_settings.DrawMapBorder);
-        if (ImGui::ColorEdit4(I18n::Tr("col_map_border"), m_settings.MapBorderColor, ImGuiColorEditFlags_NoInputs)) {
-            m_walkGrid = {};
-        }
-        ImGui::EndDisabled();
-        EndCard();
-
-        ImGui::Spacing();
-
-        BeginCard("##paths_card");
-		//nullptr => ICON_FA_ROUTE
-        Heading(nullptr, I18n::Tr("sec_paths"), I18n::Tr("sec_paths_help"));
-        Check(I18n::Tr("chk_show_paths"), "showPaths", &m_settings.ShowPaths);
-        ImGui::BeginDisabled(!m_settings.ShowPaths);
-        Check(I18n::Tr("chk_straight_line"), "straightLine", &m_settings.ShowStraightLine);
-        Check(I18n::Tr("chk_smooth_path"), "smoothPath", &m_settings.ShowSmoothPath);
-        Check(I18n::Tr("chk_tgt_labels"), "tgtLabels", &m_settings.ShowTgtLabels);
-        Check(I18n::Tr("chk_hide_reached"), "hideReached", &m_settings.HideReachedPaths);
-		        const LabelColumn col({ I18n::Tr("sld_reached_dist"), I18n::Tr("sld_line_thick") });
-        col.Row(I18n::Tr("sld_reached_dist"));
-        ImGui::SliderFloat("##reachDist", &m_settings.ReachedDistance, 10.0f, 150.0f, "%.0f");
-        col.Row(I18n::Tr("sld_line_thick"));
-        ImGui::SliderFloat("##lineThick", &m_settings.LineThickness, 1.0f, 6.0f, "%.1f");
-        ImGui::EndDisabled();
-        EndCard();
-
-        ImGui::Spacing();
-
-        BeginCard("##targets_card");
-		//nullptr => ICON_FA_CROSSHAIRS
-        Heading(nullptr, I18n::Tr("sec_targets"));
-        Check(I18n::Tr("chk_track_transitions"), "trkTrans", &m_settings.TrackTransitions);
-        Check(I18n::Tr("chk_track_bosses"), "trkBoss", &m_settings.TrackBosses);
-        Check(I18n::Tr("chk_track_tgt_boss"), "trkTgtBoss", &m_settings.TrackTgtBossArenas);
-        Check(I18n::Tr("chk_track_tgt_stairs"), "trkTgtStairs", &m_settings.TrackTgtStairs);
-        Check(I18n::Tr("chk_track_tgt_important"), "trkTgtImp", &m_settings.TrackTgtImportant);
-        if (ImGui::Button(I18n::TrId("btn_reload_tgt"))) {
-            m_tgtDb.LoadAll(DirectoryPath());
-        }
-        EndCard();
-    }
-*/
 
     void DrawSettings() override {
         if (ctx()->ImGuiContext) {
@@ -1090,29 +991,6 @@ public:
         }
 
 
-/*
-        static std::string debugUiDump;
-        if (ImGui::Button("Scan Visible UI")) {
-            debugUiDump.clear();
-            std::function<void(uintptr_t, int)> scan = [&](uintptr_t node, int depth) {
-                if (!node || depth > 3 || !ctx()->Ui.IsVisible(node)) return;
-                const std::string id = ctx()->Ui.GetStringId(node);
-                if (!id.empty()) {
-                    debugUiDump += id + "\n";
-                }
-                for (const auto child : ctx()->Ui.GetChildren(node)) {
-                    scan(child, depth + 1);
-                }
-                };
-            scan(ctx()->Ui.GetGameUiRoot(), 0);
-        }
-        if (!debugUiDump.empty()) {
-            ImGui::InputTextMultiline("##uidump", debugUiDump.data(), debugUiDump.size() + 1,
-                ImVec2(-1.0f, 120.0f), ImGuiInputTextFlags_ReadOnly);
-        }
-*/
-
-
     }
 
 
@@ -1150,7 +1028,7 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* p) {
 POEFIXER_PLUGIN_INFO(
     "PathRadar",
     "Path Radar",
-    "1.2.0",
+    "1.2.1",
     "Custom",
     "Draws terrain border texture and A* paths to exits, stairs, and bosses."
 )
