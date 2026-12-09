@@ -141,6 +141,19 @@ namespace PickupHelper {
                 getBool("ShowDebugWindow", ShowDebugWindow);
                 getInt("ScansPerSecond", ScansPerSecond);
 
+                auto readJsonStr = [&](size_t& pos, size_t limit, std::string& out) -> bool {
+                    auto q1 = s.find('"', pos);
+                    if (q1 == std::string::npos || q1 >= limit) return false;
+                    out.clear();
+                    for (size_t j = q1 + 1; j < limit; ++j) {
+                        if (s[j] == '\\' && j + 1 < limit) { out += s[++j]; continue; }
+                        if (s[j] == '"') { pos = j + 1; return true; }
+                        out += s[j];
+                    }
+                    return false;
+                    };
+
+
                 auto parseSet = [&](const std::string& key, auto& outSet, bool clearFirst) {
                     auto p = s.find("\"" + key + "\":");
                     if (p == std::string::npos) return;
