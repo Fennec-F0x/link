@@ -56,6 +56,7 @@ namespace Atlas2Plugin {
 
     struct MapGroupSettings {
         std::string Name;
+        bool Enabled = true;
         ImVec4 BackgroundColor{ 0.f, 0.f, 0.f, 0.85f };
         ImVec4 FontColor{ 1.f, 1.f, 1.f, 1.f };
         bool DrawPath = false;
@@ -65,6 +66,7 @@ namespace Atlas2Plugin {
         std::vector<std::string> Maps;
         char MapNameInput[256] = { 0 };
     };
+
 
     struct NodeData {
         int Index = -1;
@@ -112,6 +114,7 @@ namespace Atlas2Plugin {
         ImVec4 RitualPathColor{ 64.f / 255.f, 0.f, 244.f / 255.f, 1.f };
 
         bool HideCompletedMaps = true, HideNotAccessibleMaps = false, ShowAtlasGraph = false;
+        bool FilterGraphWithMaps = true;
         ImVec4 AtlasGraphLineColor{ 1.f, 1.f, 1.f, 0.35f };
         float AtlasGraphOffsetX = -10.f, AtlasGraphOffsetY = -5.f;
 
@@ -150,6 +153,7 @@ namespace Atlas2Plugin {
         MapGroupSettings searchGroup;
         searchGroup.Name = "Search";
         searchGroup.BuiltInKey = "search";
+        searchGroup.Enabled = true;
         searchGroup.FontColor = { 1.f, 1.f, 1.f, 1.f };
         searchGroup.BackgroundColor = { 0.f, 0.f, 0.f, 0.85f };
         searchGroup.BuiltInTargets["Current search query"] = true;
@@ -159,6 +163,7 @@ namespace Atlas2Plugin {
         MapGroupSettings nexusGroup;
         nexusGroup.Name = "Corrupted Nexus";
         nexusGroup.BuiltInKey = "corrupted_nexus";
+        nexusGroup.Enabled = true;
         nexusGroup.FontColor = { 0.45f, 0.f, 0.f, 1.f };
         nexusGroup.BuiltInTargets["Corrupted Nexus content"] = true;
         nexusGroup.DrawPath = true;
@@ -167,6 +172,7 @@ namespace Atlas2Plugin {
         MapGroupSettings mirrorGroup;
         mirrorGroup.Name = "Grand Mirror";
         mirrorGroup.BuiltInKey = "grand_mirror";
+        mirrorGroup.Enabled = true;
         mirrorGroup.FontColor = { 0.f, 170.f / 255.f, 1.f, 1.f };
         mirrorGroup.BuiltInTargets["Grand Mirror content"] = true;
         mirrorGroup.DrawPath = true;

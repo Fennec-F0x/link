@@ -200,15 +200,56 @@ void Atlas2PluginImpl::SaveSettings() {
     out << "  \"BiomeBorderThickness\": " << m_settings.BiomeBorderThickness << ",\n";
     out << "  \"PathLineThickness\": " << m_settings.PathLineThickness << ",\n";
     out << "  \"ShowAtlasGraph\": " << (m_settings.ShowAtlasGraph ? "true" : "false") << ",\n";
+    out << "  \"FilterGraphWithMaps\": " << (m_settings.FilterGraphWithMaps ? "true" : "false") << ",\n";
     out << "  \"ShowRitualPrediction\": " << (m_settings.ShowRitualPrediction ? "true" : "false") << ",\n";
     out << "  \"ShowRitualPlanner\": " << (m_settings.ShowRitualPlanner ? "true" : "false") << ",\n";
     out << "  \"ScaleMultiplier\": " << m_settings.ScaleMultiplier << ",\n";
     out << "  \"AnchorNudgeX\": " << m_settings.AnchorNudge.x << ",\n";
     out << "  \"AnchorNudgeY\": " << m_settings.AnchorNudge.y << ",\n";
     out << "  \"SearchQuery\": \"" << esc(m_settings.SearchQuery) << "\",\n";
-    out << "  \"RitualRewardFilter\": \"" << esc(m_settings.RitualRewardFilter) << "\"\n";
+    out << "  \"RitualRewardFilter\": \"" << esc(m_settings.RitualRewardFilter) << "\",\n";
+
+    out << "  \"BiomeOverrides\": {\n";
+    size_t bi = 0;
+    for (const auto& [id, ov] : m_settings.BiomeOverrides) {
+        out << "    \"" << static_cast<int>(id) << "\": { \"Show\": " << (ov.Show.value_or(true) ? "true" : "false");
+        if (ov.BorderColor) {
+            const auto& c = *ov.BorderColor;
+            out << ", \"BorderColor\": [" << c.x << ", " << c.y << ", " << c.z << ", " << c.w << "]";
+        }
+        out << " }" << (++bi < m_settings.BiomeOverrides.size() ? "," : "") << "\n";
+    }
+    out << "  },\n";
+
+    out << "  \"RitualRewardWeights\": {\n";
+    size_t wi = 0;
+    for (const auto& [k, v] : m_settings.RitualRewardWeights) {
+        out << "    \"" << esc(k) << "\": " << v << (++wi < m_settings.RitualRewardWeights.size() ? "," : "") << "\n";
+    }
+    out << "  },\n";
+
+    out << "  \"MapGroups\": [\n";
+    for (size_t gi = 0; gi < m_settings.MapGroups.size(); ++gi) {
+        const auto& g = m_settings.MapGroups[gi];
+        out << "    {\n";
+        out << "      \"Name\": \"" << esc(g.Name) << "\",\n";
+        out << "      \"BuiltInKey\": \"" << esc(g.BuiltInKey) << "\",\n";
+        out << "      \"Enabled\": " << (g.Enabled ? "true" : "false") << ",\n";
+        out << "      \"DrawPath\": " << (g.DrawPath ? "true" : "false") << ",\n";
+        out << "      \"MaxHops\": " << g.MaxHops << ",\n";
+        out << "      \"BackgroundColor\": [" << g.BackgroundColor.x << ", " << g.BackgroundColor.y << ", " << g.BackgroundColor.z << ", " << g.BackgroundColor.w << "],\n";
+        out << "      \"FontColor\": [" << g.FontColor.x << ", " << g.FontColor.y << ", " << g.FontColor.z << ", " << g.FontColor.w << "],\n";
+        out << "      \"Maps\": [";
+        for (size_t mi = 0; mi < g.Maps.size(); ++mi) {
+            out << "\"" << esc(g.Maps[mi]) << "\"" << (mi + 1 < g.Maps.size() ? ", " : "");
+        }
+        out << "]\n";
+        out << "    }" << (gi + 1 < m_settings.MapGroups.size() ? "," : "") << "\n";
+    }
+    out << "  ]\n";
     out << "}\n";
 }
+
 
 void Atlas2PluginImpl::LoadUserSettings() {
     auto p = DirectoryPath() / "config" / "settings.json";
@@ -227,6 +268,7 @@ void Atlas2PluginImpl::LoadUserSettings() {
     m_settings.BiomeBorderThickness = static_cast<float>(root.NumOr("BiomeBorderThickness", m_settings.BiomeBorderThickness));
     m_settings.PathLineThickness = static_cast<float>(root.NumOr("PathLineThickness", m_settings.PathLineThickness));
     m_settings.ShowAtlasGraph = root.BoolOr("ShowAtlasGraph", m_settings.ShowAtlasGraph);
+    m_settings.FilterGraphWithMaps = root.BoolOr("FilterGraphWithMaps", m_settings.FilterGraphWithMaps);
     m_settings.ShowRitualPrediction = root.BoolOr("ShowRitualPrediction", m_settings.ShowRitualPrediction);
     m_settings.ShowRitualPlanner = root.BoolOr("ShowRitualPlanner", m_settings.ShowRitualPlanner);
     m_settings.ScaleMultiplier = static_cast<float>(root.NumOr("ScaleMultiplier", m_settings.ScaleMultiplier));
@@ -236,6 +278,49 @@ void Atlas2PluginImpl::LoadUserSettings() {
     std::string sq = root.StrOr("SearchQuery");
     strncpy_s(m_settings.SearchQuery, sq.c_str(), sizeof(m_settings.SearchQuery) - 1);
     m_settings.RitualRewardFilter = root.StrOr("RitualRewardFilter", m_settings.RitualRewardFilter);
+
+    const JsonVal* bo = root.Get("BiomeOverrides");
+    if (bo && bo->type == JsonVal::Obj) {
+        m_settings.BiomeOverrides.clear();
+        for (const auto& [k, v] : bo->o) {
+            int id = std::atoi(k.c_str());
+            if (id < 0 || id > 255 || v.type != JsonVal::Obj) continue;
+            auto& ov = m_settings.BiomeOverrides[static_cast<uint8_t>(id)];
+            if (v.Get("Show")) ov.Show = v.BoolOr("Show", true);
+            if (const JsonVal* bc = v.Get("BorderColor")) ov.BorderColor = ParseJsonColor(bc, { 1.f, 1.f, 1.f, 1.f });
+            m_settings.BiomeOverrides[static_cast<uint8_t>(id)] = std::move(ov);
+        }
+    }
+
+    const JsonVal* rw = root.Get("RitualRewardWeights");
+    if (rw && rw->type == JsonVal::Obj) {
+        m_settings.RitualRewardWeights.clear();
+        for (const auto& [k, v] : rw->o) {
+            if (v.type == JsonVal::Num) m_settings.RitualRewardWeights[k] = static_cast<int>(v.n);
+        }
+    }
+
+    const JsonVal* mg = root.Get("MapGroups");
+    if (mg && mg->type == JsonVal::Arr && !mg->a.empty()) {
+        m_settings.MapGroups.clear();
+        for (const auto& item : mg->a) {
+            if (item.type != JsonVal::Obj) continue;
+            MapGroupSettings g;
+            g.Name = item.StrOr("Name");
+            g.BuiltInKey = item.StrOr("BuiltInKey");
+            g.Enabled = item.BoolOr("Enabled", true);
+            g.DrawPath = item.BoolOr("DrawPath", false);
+            g.MaxHops = item.IntOr("MaxHops", 15);
+            g.BackgroundColor = ParseJsonColor(item.Get("BackgroundColor"), { 0.f, 0.f, 0.f, 0.85f });
+            g.FontColor = ParseJsonColor(item.Get("FontColor"), { 1.f, 1.f, 1.f, 1.f });
+            if (const JsonVal* mapsArr = item.Get("Maps"); mapsArr && mapsArr->type == JsonVal::Arr) {
+                for (const auto& m : mapsArr->a) {
+                    if (m.type == JsonVal::Str && !m.s.empty()) g.Maps.push_back(m.s);
+                }
+            }
+            m_settings.MapGroups.push_back(std::move(g));
+        }
+    }
 }
 
 void Atlas2PluginImpl::RefreshNodeCache() {
@@ -247,9 +332,12 @@ void Atlas2PluginImpl::RefreshNodeCache() {
     for (const auto& c : conns) {
         GridPoint src{ c.x, c.y };
         for (const auto& nb : c.neighbors) {
-            adj[src].push_back({ nb.first, nb.second });
+            GridPoint dst{ nb.first, nb.second };
+            adj[src].push_back(dst);
+            adj[dst].push_back(src);
         }
     }
+
 
     for (size_t i = 0; i < nodes.size(); ++i) {
         const auto& n = nodes[i];
@@ -312,10 +400,15 @@ void Atlas2PluginImpl::RebuildRoutingGraph() {
 
     for (const auto& nd : m_nodeCache) {
         m_routeGraph[nd.GridPosition] = nd.ConnectedGridPositions;
-        if (nd.State == NodeState::AccessibleNow) {
+        int st = static_cast<int>(nd.State);
+        bool completed = (st == 4) || ((nd.Flags & 0x10u) != 0 && nd.Marker != 0);
+        bool accessible = !completed && (st == 2 || st == 17);
+        if (accessible) {
             m_accessibleNodes.insert(nd.GridPosition);
         }
     }
+
+
 
     std::unordered_set<GridPoint, GridPointHash> visited;
     std::queue<GridPoint> q;
@@ -559,8 +652,10 @@ void Atlas2PluginImpl::DrawAtlasOverlay(ImDrawList* dl, float uiScale) {
         if (distSq <= 45.f * 45.f) {
             m_ritualHoverGrid = nd.GridPosition;
 
-            // Ctrl + ЛКМ: добавить или убрать карту из выбранной кастомной группы
-            if ((ImGui::GetIO().KeyCtrl) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            static bool wasLmbDown = false;
+            bool lmbDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrlDown && lmbDown && !wasLmbDown) {
                 if (m_activeEditGroupIdx >= 0 && m_activeEditGroupIdx < static_cast<int>(m_settings.MapGroups.size())) {
                     auto& grp = m_settings.MapGroups[m_activeEditGroupIdx];
                     if (grp.BuiltInKey.empty() && !nd.MapName.empty()) {
@@ -573,60 +668,47 @@ void Atlas2PluginImpl::DrawAtlasOverlay(ImDrawList* dl, float uiScale) {
                     }
                 }
             }
+            wasLmbDown = lmbDown;
+
 
             if (inspectKey) {
                 inspectKey = false;
-                std::string dump = "F9 INSPECT: name=" + nd.MapName +
-                    " state=" + std::to_string((int)nd.State) +
-                    " flags=" + std::to_string(nd.Flags);
+                std::string dump = "F9 INSPECT: name=" + nd.MapName + " st=" + std::to_string((int)nd.State);
                 for (uintptr_t ch : ctx()->Ui.GetChildren(nd.Address)) {
-                    std::string cn = ctx()->Ui.GetControlName(ch);
-                    if (cn == "content_stack_layout") {
+                    if (ctx()->Ui.GetControlName(ch) == "content_stack_layout") {
                         auto icons = ctx()->Ui.GetChildren(ch);
-                        dump += " | icons_cnt=" + std::to_string(icons.size());
                         for (size_t ii = 0; ii < icons.size(); ++ii) {
-                            auto u = ctx()->Ui.Read(icons[ii]);
-                            dump += " [" + std::to_string(ii) + " vis=" + std::to_string(u.IsVisible) +
-                                " cn=" + ctx()->Ui.GetControlName(icons[ii]) +
-                                " sid=" + ctx()->Ui.GetStringId(icons[ii]) + "]";
+                            for (int off = 0x140; off <= 0x380; off += 8) {
+                                uintptr_t ptr = 0;
+                                if (!ctx()->Memory.Read(icons[ii] + off, &ptr, 8) || ptr < 0x10000) continue;
+                                auto ws = ctx()->Memory.ReadWString(ptr);
+                                if (ws.size() > 4 && ws.size() < 160 && ws.find(L'/') != std::wstring::npos) {
+                                    std::string s(ws.begin(), ws.end());
+                                    dump += " | i" + std::to_string(ii) + "[0x" + std::to_string(off) + "]=" + s;
+                                }
+                            }
                         }
                     }
                 }
                 ctx()->Log.Info(dump.c_str());
             }
+
         }
     }
-
+ 
     if (centers.empty()) return;
+
 
 
 
     const float fontSize = ImGui::GetFontSize() * uiScale;
 
 
-
-
-    if (m_settings.ShowAtlasGraph) {
-        float th = (std::max)(1.f, uiScale * 2.5f);
-        ImU32 graphCol = Vec4ToImU32(m_settings.AtlasGraphLineColor);
-        ImVec2 off{ m_settings.AtlasGraphOffsetX * uiScale, m_settings.AtlasGraphOffsetY * uiScale };
-
-        for (const auto& nd : m_nodeCache) {
-            auto itA = centers.find(nd.GridPosition);
-            if (itA == centers.end()) continue;
-            ImVec2 sa{ itA->second.x + off.x, itA->second.y + off.y };
-            for (const auto& dst : nd.ConnectedGridPositions) {
-                if (!(nd.GridPosition < dst)) continue;
-                auto itB = centers.find(dst);
-                if (itB != centers.end())
-                    dl->AddLine(sa, { itB->second.x + off.x, itB->second.y + off.y }, graphCol, th);
-            }
-        }
-    }
-
     std::string searchQ = NormalizeName(m_settings.SearchQuery);
     bool doSearch = !searchQ.empty();
     std::vector<std::string> searchTerms;
+
+
     if (doSearch) {
         std::stringstream ss(searchQ);
         std::string item;
@@ -635,6 +717,44 @@ void Atlas2PluginImpl::DrawAtlasOverlay(ImDrawList* dl, float uiScale) {
             if (!trimmed.empty()) searchTerms.push_back(trimmed);
         }
     }
+
+
+    std::unordered_set<GridPoint, GridPointHash> graphVisible;
+    if (m_settings.ShowAtlasGraph && m_settings.FilterGraphWithMaps) {
+        for (const auto& nd : m_nodeCache) {
+            if (!centers.count(nd.GridPosition) || nd.MapName.empty()) continue;
+            bool ok = !doSearch;
+            for (const auto& t : searchTerms) if (ContainsIgnoreCase(nd.MapName, t)) { ok = true; break; }
+            if (!ok) continue;
+            int st = static_cast<int>(nd.State);
+            bool comp = (st == 4) || ((nd.Flags & 0x10u) != 0 && nd.Marker != 0);
+            bool acc = !comp && (st == 2 || st == 17);
+            if ((m_settings.HideCompletedMaps && comp) || (m_settings.HideNotAccessibleMaps && !comp && !acc)) continue;
+            graphVisible.insert(nd.GridPosition);
+        }
+    }
+
+
+    if (m_settings.ShowAtlasGraph) {
+        float th = (std::max)(1.f, uiScale * 2.5f);
+        ImU32 graphCol = Vec4ToImU32(m_settings.AtlasGraphLineColor);
+        ImVec2 off{ m_settings.AtlasGraphOffsetX * uiScale, m_settings.AtlasGraphOffsetY * uiScale };
+
+        for (const auto& nd : m_nodeCache) {
+            if (m_settings.FilterGraphWithMaps && !graphVisible.count(nd.GridPosition)) continue;
+            auto itA = centers.find(nd.GridPosition);
+            if (itA == centers.end()) continue;
+            ImVec2 sa{ itA->second.x + off.x, itA->second.y + off.y };
+            for (const auto& dst : nd.ConnectedGridPositions) {
+                if (!(nd.GridPosition < dst)) continue;
+                if (m_settings.FilterGraphWithMaps && !graphVisible.count(dst)) continue;
+                auto itB = centers.find(dst);
+                if (itB != centers.end())
+                    dl->AddLine(sa, { itB->second.x + off.x, itB->second.y + off.y }, graphCol, th);
+            }
+        }
+    }
+
 
     for (const auto& nd : m_nodeCache) {
         auto cIt = centers.find(nd.GridPosition);
@@ -655,13 +775,15 @@ void Atlas2PluginImpl::DrawAtlasOverlay(ImDrawList* dl, float uiScale) {
 
         int st = static_cast<int>(nd.State);
         bool completed = (st == 4) || ((nd.Flags & 0x10u) != 0 && nd.Marker != 0);
-        bool accessible = !completed && ((st == 2) || ((nd.Marker & 1u) != 0));
+        bool accessible = !completed && (st == 2 || st == 17);
         bool notAccessible = !completed && !accessible;
+
 
 
 
         const MapGroupSettings* matchedGroup = nullptr;
         for (const auto& grp : m_settings.MapGroups) {
+            if (!grp.Enabled) continue;
             bool hit = false;
             if (grp.BuiltInKey == "search" && doSearch && matchesSearch) hit = true;
             else if (grp.BuiltInKey == "corrupted_nexus") {
@@ -768,6 +890,7 @@ void Atlas2PluginImpl::DrawSettings() {
     Check("Show Biome Border", "showBiome", &m_settings.ShowBiomeBorder);
     ImGui::SliderFloat("Biome Border Thickness", &m_settings.BiomeBorderThickness, 1.f, 6.f, "%.1f");
     Check("Show Atlas Graph", "showGraph", &m_settings.ShowAtlasGraph);
+    Check("Filter Graph With Hidden Maps", "filterGraph", &m_settings.FilterGraphWithMaps);
     EndCard();
 
     ImGui::Spacing();
@@ -815,7 +938,7 @@ void Atlas2PluginImpl::DrawSettings() {
 
     ImGui::Spacing();
     BeginCard("##groups");
-    Heading(nullptr, "Map Groups & Auto-Pathing", "Highlight map lists and draw shortest BFS paths. Hold Ctrl + Left Click on an atlas map to toggle it in the selected group.");
+    Heading(nullptr, "Map Groups & Auto-Pathing", "Ctrl+Click on atlas map to toggle in active group.");
 
     if (SubtleButton("+ Add Custom Group")) {
         MapGroupSettings g;
@@ -823,8 +946,8 @@ void Atlas2PluginImpl::DrawSettings() {
         g.Enabled = true;
         g.DrawPath = true;
         g.MaxHops = 5;
-        g.BackgroundColor = IM_COL32(30, 80, 140, 220);
-        g.TextColor = IM_COL32(255, 255, 255, 255);
+        g.BackgroundColor = ImVec4(0.12f, 0.31f, 0.55f, 0.86f);
+        g.FontColor = ImVec4(1.f, 1.f, 1.f, 1.f);
         m_settings.MapGroups.push_back(std::move(g));
         m_activeEditGroupIdx = static_cast<int>(m_settings.MapGroups.size()) - 1;
         SaveSettings();
@@ -841,14 +964,14 @@ void Atlas2PluginImpl::DrawSettings() {
         ImGui::SameLine();
         if (Swatch("##bg", grp.BackgroundColor)) grpChanged = true;
         ImGui::SameLine();
-        if (Swatch("##fg", grp.TextColor)) grpChanged = true;
+        if (Swatch("##fg", grp.FontColor)) grpChanged = true;
         ImGui::SameLine();
 
         bool isSelected = (m_activeEditGroupIdx == gi);
-        std::string header = grp.Name + (isSelected ? " [Active Ctrl+Click]" : "");
-        if (ImGui::Selectable(header.c_str(), isSelected, 0, ImVec2(220.f, 0.f))) {
+        std::string header = grp.Name + (isSelected ? " [Active]" : "");
+        if (ImGui::Selectable(header.c_str(), isSelected, 0, ImVec2(200.f, 0.f)))
             m_activeEditGroupIdx = gi;
-        }
+
         ImGui::SameLine();
         if (ImGui::Checkbox("Path##path", &grp.DrawPath)) grpChanged = true;
         ImGui::SameLine();
@@ -865,25 +988,19 @@ void Atlas2PluginImpl::DrawSettings() {
             if (grp.BuiltInKey.empty()) {
                 ImGui::SetNextItemWidth(220.f);
                 if (InputString("##gname", "Group Name", grp.Name)) grpChanged = true;
-                // Редактирование списка карт в группе через запятую
                 std::string joined;
                 for (size_t mi = 0; mi < grp.Maps.size(); ++mi) {
                     if (mi > 0) joined += ", ";
                     joined += grp.Maps[mi];
                 }
                 ImGui::SetNextItemWidth(-1.f);
-                if (InputString("##gmaps", "Maps (comma-separated, or Ctrl+Click on Atlas)", joined)) {
+                if (InputString("##gmaps", "Maps (comma-separated)", joined)) {
                     grp.Maps.clear();
-                    size_t pos = 0;
-                    while (pos < joined.size()) {
-                        size_t comma = joined.find(',', pos);
-                        std::string item = (comma == std::string::npos) ? joined.substr(pos) : joined.substr(pos, comma - pos);
-                        size_t b = item.find_first_not_of(" \t\r\n");
-                        size_t e = item.find_last_not_of(" \t\r\n");
-                        if (b != std::string::npos && e != std::string::npos)
-                            grp.Maps.push_back(item.substr(b, e - b + 1));
-                        if (comma == std::string::npos) break;
-                        pos = comma + 1;
+                    std::stringstream ss(joined);
+                    std::string tok;
+                    while (std::getline(ss, tok, ',')) {
+                        std::string tr = NormalizeName(tok);
+                        if (!tr.empty()) grp.Maps.push_back(tr);
                     }
                     grpChanged = true;
                 }
@@ -894,16 +1011,19 @@ void Atlas2PluginImpl::DrawSettings() {
             ImGui::Unindent(16.f);
         }
 
+
         if (grpChanged) SaveSettings();
         ImGui::PopID();
     }
     if (removeGroupIdx >= 0 && removeGroupIdx < static_cast<int>(m_settings.MapGroups.size())) {
         m_settings.MapGroups.erase(m_settings.MapGroups.begin() + removeGroupIdx);
-        if (m_activeEditGroupIdx >= static_cast<int>(m_settings.MapGroups.size()))
-            m_activeEditGroupIdx = 0;
+        if (m_activeEditGroupIdx >= static_cast<int>(m_settings.MapGroups.size())) m_activeEditGroupIdx = 0;
         SaveSettings();
     }
+
+
     EndCard();
+
 
     ImGui::Spacing();
     BeginCard("##ritual_weights");
@@ -913,37 +1033,38 @@ void Atlas2PluginImpl::DrawSettings() {
     ImGui::SetNextItemWidth(180.f);
     ImGui::InputTextWithHint("##wname", "Reward keyword (e.g. Omen)", newWeightName, sizeof(newWeightName));
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(90.f);
+    ImGui::SetNextItemWidth(135.f);
     ImGui::InputInt("##wscore", &newWeightScore, 10, 50);
     ImGui::SameLine();
     if (SubtleButton("Add##wadd") && newWeightName[0] != '\0') {
-        m_ritualPlanner.SetCustomWeight(newWeightName, newWeightScore);
+        m_settings.RitualRewardWeights[newWeightName] = newWeightScore;
+        m_plannerChainsWeightsVersion = -1;
         newWeightName[0] = '\0';
         SaveSettings();
     }
     ImGui::Spacing();
-    int removeWeightIdx = -1;
-    auto& weights = m_ritualPlanner.GetRewardWeightsMutable();
-    for (int wi = 0; wi < static_cast<int>(weights.size()); ++wi) {
-        ImGui::PushID(wi);
-        ImGui::SetNextItemWidth(180.f);
-        ImGui::TextUnformatted(weights[wi].first.c_str());
+    std::string removeWeightKey;
+    int wi = 0;
+    for (auto& [wKey, wVal] : m_settings.RitualRewardWeights) {
+        ImGui::PushID(wi++);
+        ImGui::TextUnformatted(wKey.c_str());
         ImGui::SameLine(200.f);
         ImGui::SetNextItemWidth(110.f);
-        if (ImGui::InputInt("##sc", &weights[wi].second, 10, 50)) {
-            m_ritualPlanner.InvalidateCache();
+        if (ImGui::InputInt("##sc", &wVal, 10, 50)) {
+            m_plannerChainsWeightsVersion = -1;
             SaveSettings();
         }
         ImGui::SameLine();
-        if (SubtleButton("X##wdel")) removeWeightIdx = wi;
+        if (SubtleButton("X##wdel")) removeWeightKey = wKey;
         ImGui::PopID();
     }
-    if (removeWeightIdx >= 0 && removeWeightIdx < static_cast<int>(weights.size())) {
-        weights.erase(weights.begin() + removeWeightIdx);
-        m_ritualPlanner.InvalidateCache();
+    if (!removeWeightKey.empty()) {
+        m_settings.RitualRewardWeights.erase(removeWeightKey);
+        m_plannerChainsWeightsVersion = -1;
         SaveSettings();
     }
     EndCard();
+
 
 
 }
