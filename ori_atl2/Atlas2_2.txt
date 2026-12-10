@@ -1,0 +1,774 @@
+
+        #region Routing helpers
+
+        // Multi-source BFS from all accessible nodes over the undirected graph, skipping blocked
+        // (failed) nodes. Nodes in `noPass` are never seeded as a source and never expanded, so they
+        // can't be a start or a pass-through — but they can still be *reached* (a path may end at one),
+        // so routing TO such a node still works. Returns a cameFrom tree pointing toward the nearest
+        // source — reconstruct paths with PathFromAccessible.
+        private static Dictionary<StdTuple2D<int>, StdTuple2D<int>> MultiSourceBfs(
+            Dictionary<StdTuple2D<int>, List<StdTuple2D<int>>> graph,
+            HashSet<StdTuple2D<int>> sources,
+            HashSet<StdTuple2D<int>> blocked,
+            HashSet<StdTuple2D<int>> noPass)
+        {
+            var cameFrom = new Dictionary<StdTuple2D<int>, StdTuple2D<int>>();
+            var visited = new HashSet<StdTuple2D<int>>();
+            var queue = new Queue<StdTuple2D<int>>();
+
+            foreach (var s in sources)
+                if (graph.ContainsKey(s) && !blocked.Contains(s) && !noPass.Contains(s) && visited.Add(s))
+                    queue.Enqueue(s);
+
+            while (queue.Count > 0)
+            {
+                var cur = queue.Dequeue();
+                // A no-pass node can be reached (it's a valid target) but is never expanded, so no
+                // route is ever drawn THROUGH it.
+                if (noPass.Contains(cur))
+                    continue;
+                if (!graph.TryGetValue(cur, out var neighbors))
+                    continue;
+                foreach (var nb in neighbors)
+                {
+                    if (blocked.Contains(nb) || !visited.Add(nb))
+                        continue;
+                    cameFrom[nb] = cur;
+                    queue.Enqueue(nb);
+                }
+            }
+
+            return cameFrom;
+        }
+
+        // Reconstruct the shortest-hop path from any accessible source to
+        // target, or null if unreachable.
+        private static List<StdTuple2D<int>> PathFromAccessible(
+            StdTuple2D<int> target,
+            Dictionary<StdTuple2D<int>, StdTuple2D<int>> cameFrom,
+            HashSet<StdTuple2D<int>> sources)
+        {
+            if (sources.Contains(target))
+                return new List<StdTuple2D<int>> { target };
+            if (!cameFrom.ContainsKey(target))
+                return null;
+
+            var path = new List<StdTuple2D<int>> { target };
+            var cur = target;
+            while (cameFrom.TryGetValue(cur, out var prev))
+            {
+                cur = prev;
+                path.Add(cur);
+            }
+            path.Reverse();
+            return path;
+        }
+
+        // Draw consecutive node centers with dots at each hop.
+        private static void DrawNodePath(
+            ImDrawListPtr drawList,
+            List<StdTuple2D<int>> path,
+            Dictionary<StdTuple2D<int>, Vector2> centers,
+            uint color,
+            float thickness,
+            RectangleF screenBounds)
+        {
+            drawList.ChannelsSetCurrent(ChannelLines);
+            Vector2? prev = null;
+            foreach (var g in path)
+            {
+                if (!centers.TryGetValue(g, out var c))
+                    { prev = null; continue; }
+                if (prev.HasValue)
+                {
+                    // Draw segment only when at least one endpoint is on screen.
+                    if (screenBounds.Contains(prev.Value.X, prev.Value.Y)
+                        || screenBounds.Contains(c.X, c.Y))
+                    {
+                        drawList.AddLine(prev.Value, c, color, thickness);
+                    }
+                }
+                prev = c;
+            }
+
+            // Dots only for on-screen nodes.
+            drawList.ChannelsSetCurrent(ChannelDots);
+            foreach (var g in path)
+            {
+                if (centers.TryGetValue(g, out var c) && screenBounds.Contains(c.X, c.Y))
+                    drawList.AddCircleFilled(c, thickness * 0.9f, color);
+            }
+        }
+
+#endregion
+
+        private void DrawFogShips(ImDrawListPtr drawList, RectangleF panelRect, float uiScale,
+            IReadOnlyDictionary<StdTuple2D<int>, Vector2> centers)
+        {
+            // yokkenUA observed that culled ship buttons retain stale screen coordinates. Their
+            // grid coordinates remain valid, however, and match the chunk node chosen by the
+            // game's minimum-distance snap. Fogged nodes keep live transformed positions, so the
+            // icon is anchored to that node instead of the invisible button widget.
+            fogShipIcons.Clear();
+            var buttons = Core.States.InGameStateObject.GameUi.AtlasOceanButtons;
+            var visibleChunks = buttons.Where(button => button.IsVisible)
+                .Select(button => (button.GridPosition.X >> 4, button.GridPosition.Y >> 4)).ToHashSet();
+            var hidden = buttons.Where(button => !button.IsVisible)
+                .GroupBy(button => (button.GridPosition.X >> 4, button.GridPosition.Y >> 4))
+                .Where(group => !visibleChunks.Contains(group.Key));
+
+            drawList.ChannelsSetCurrent(ChannelLabels);
+            float height = MathF.Max(8f, Settings.ShipIconSize * uiScale);
+            bool haveIcon = TryGetIcon("UnchartedShip", out var ptr, out var iw, out var ih);
+            foreach (var group in hidden)
+            {
+                var anchor = group.First().GridPosition;
+                if (!centers.TryGetValue(anchor, out var center))
+                {
+                    var nearest = centers.Where(entry =>
+                            (entry.Key.X >> 4, entry.Key.Y >> 4) == group.Key)
+                        .OrderBy(entry => Math.Abs(entry.Key.X - anchor.X) + Math.Abs(entry.Key.Y - anchor.Y))
+                        .FirstOrDefault();
+                    center = nearest.Value;
+                }
+
+                if (center == Vector2.Zero || !panelRect.Contains(center.X, center.Y))
+                    continue;
+
+                if (haveIcon)
+                {
+                    float width = height * iw / Math.Max(1, ih);
+                    drawList.AddImage(ptr, center - new Vector2(width, height) * 0.5f,
+                        center + new Vector2(width, height) * 0.5f);
+                }
+                else
+                {
+                    float radius = height * 0.35f;
+                    drawList.AddCircleFilled(center, radius, ImGuiHelper.Color(new Vector4(0.04f, 0.08f, 0.12f, 0.9f)));
+                    drawList.AddCircle(center, radius, ImGuiHelper.Color(Settings.UnchartedLeylineColor), 0,
+                        MathF.Max(1.5f, radius * 0.25f));
+                }
+
+                fogShipIcons.Add((group.Key, center, height * 0.5f));
+            }
+        }
+
+        private void DrawUnchartedLeylines(ImDrawListPtr drawList, UiElementBase atlasUi, RectangleF panelRect,
+            float uiScale, Vector2 mouse, IReadOnlyDictionary<StdTuple2D<int>, Vector2> centers)
+        {
+            // Uncharted Waters reverse-engineering credited to yokkenUA: a ship reveals the 16x16
+            // atlas chunk containing its grid coordinate. Only show the hovered ship's chunk; all
+            // ship chunks at once turn the overlay into an unreadable mesh.
+            (int X, int Y)? hoveredChunk = null;
+            foreach (var button in Core.States.InGameStateObject.GameUi.AtlasOceanButtons.Where(button => button.IsVisible))
+            {
+                var ui = atlasUi[button.Index];
+                if (ui == null)
+                    continue;
+                var min = ui.Position;
+                var max = min + ui.Size;
+                if (mouse.X >= min.X && mouse.X <= max.X && mouse.Y >= min.Y && mouse.Y <= max.Y)
+                {
+                    hoveredChunk = (button.GridPosition.X >> 4, button.GridPosition.Y >> 4);
+                    break;
+                }
+            }
+
+            if (hoveredChunk == null)
+            {
+                foreach (var icon in fogShipIcons)
+                {
+                    if (mouse.X >= icon.Center.X - icon.Half && mouse.X <= icon.Center.X + icon.Half &&
+                        mouse.Y >= icon.Center.Y - icon.Half && mouse.Y <= icon.Center.Y + icon.Half)
+                    {
+                        hoveredChunk = icon.Chunk;
+                        break;
+                    }
+                }
+            }
+
+            if (hoveredChunk == null)
+                return;
+
+            var chunkCenters = centers.Where(entry =>
+                    (entry.Key.X >> 4, entry.Key.Y >> 4) == hoveredChunk.Value)
+                .ToDictionary(entry => entry.Key, entry => entry.Value);
+            var displaySize = ImGui.GetIO().DisplaySize;
+            var screenBounds = new RectangleF(0f, 0f, displaySize.X, displaySize.Y);
+            drawList.ChannelsSetCurrent(ChannelGrid);
+            uint color = ImGuiHelper.Color(Settings.UnchartedLeylineColor);
+            float thickness = MathF.Max(1f, Settings.UnchartedLeylineThickness * uiScale);
+            foreach (var entry in chunkCenters)
+            {
+                bool sourceOnScreen = screenBounds.Contains(entry.Value.X, entry.Value.Y);
+                if (sourceOnScreen)
+                    drawList.AddCircleFilled(entry.Value, MathF.Max(2f, thickness * 0.9f), color);
+                if (!cachedRouteGraph.TryGetValue(entry.Key, out var connected))
+                    continue;
+                foreach (var target in connected)
+                {
+                    bool canonical = entry.Key.X < target.X || (entry.Key.X == target.X && entry.Key.Y <= target.Y);
+                    if (!canonical || !chunkCenters.TryGetValue(target, out var targetCenter))
+                        continue;
+
+                    bool targetOnScreen = screenBounds.Contains(targetCenter.X, targetCenter.Y);
+                    if (sourceOnScreen || targetOnScreen)
+                        drawList.AddLine(entry.Value, targetCenter, color, thickness);
+                }
+            }
+        }
+
+        private void LoadBiomeMap()
+        {
+            var path = Path.Join(DllDirectory, "json", "biome.json");
+            if (!File.Exists(path))
+                return;
+
+            var json = File.ReadAllText(path);
+            var contents = JsonConvert.DeserializeObject<Dictionary<string, BiomeInfo>>(json);
+
+            Biomes.Clear();
+
+            if (contents is null)
+                return;
+
+            foreach (var content in contents)
+            {
+                if (byte.TryParse(content.Key, out var id))
+                    Biomes[id] = content.Value;
+            }
+
+            ApplyBiomeOverrides();
+        }
+
+        private void LoadContentMap()
+        {
+            var path = Path.Join(DllDirectory, "json", "content.json");
+            if (!File.Exists(path))
+                return;
+
+            var json = File.ReadAllText(path);
+            var contents = JsonConvert.DeserializeObject<Dictionary<string, ContentInfo>>(json);
+
+            MapTags.Clear();
+            MapPlain.Clear();
+
+            if (contents is null)
+                return;
+
+            foreach (var content in contents)
+            {
+                if (content.Key.All(char.IsLetter))
+                    MapTags[content.Key] = content.Value;
+                else
+                    MapPlain[content.Key] = content.Value;
+            }
+
+            ApplyContentOverrides();
+        }
+
+        private static float ComputeDisplayScale(float refW, float refH)
+        {
+            var io = ImGui.GetIO();
+            var sx = io.DisplaySize.X / MathF.Max(1f, refW);
+            var sy = io.DisplaySize.Y / MathF.Max(1f, refH);
+            return MathF.Min(sx, sy);
+        }
+
+        // Draw one centered content line under the map label, advancing the layout cursor.
+        private static void DrawContentLine(ImDrawListPtr drawList, string text, float centerX,
+            ref float nextRowTopY, float rowGap, Vector4 fontColor)
+        {
+            var size = ImGui.CalcTextSize(text);
+            var pos = new Vector2(centerX - size.X * 0.5f, nextRowTopY);
+            drawList.AddText(pos, ImGuiHelper.Color(fontColor), text);
+            nextRowTopY += size.Y + rowGap;
+        }
+
+        private static void DrawSquares(ImDrawListPtr drawList, List<ContentInfo> infos, float centerX,
+            ref float nextRowTopY, float rowGap, float uiScale)
+        {
+            if (infos.Count == 0)
+                return;
+
+            const float fixedHeightBase = 18f;
+            const float paddingBase = 6f;
+            float fixedHeight = fixedHeightBase * uiScale;
+            float padding = paddingBase * uiScale;
+
+            var widths = new List<float>(infos.Count);
+            float totalW = 0f;
+
+            foreach (var info in infos)
+            {
+                var abbrev = string.IsNullOrWhiteSpace(info.Abbrev) ? info.Label[..1] : info.Abbrev;
+                var textSize = ImGui.CalcTextSize(abbrev);
+                float w = MathF.Max(fixedHeight, textSize.X + padding);
+                widths.Add(w);
+                totalW += w;
+            }
+
+            var basePos = new Vector2(centerX - totalW * 0.5f, nextRowTopY);
+
+            for (int i = 0; i < infos.Count; i++)
+            {
+                var info = infos[i];
+                string abbrev;
+                if (string.IsNullOrWhiteSpace(info.Abbrev))
+                    abbrev = !string.IsNullOrEmpty(info.Label) ? info.Label.Substring(0, 1) : "?";
+                else
+                    abbrev = info.Abbrev;
+                var boxSize = new Vector2(widths[i], fixedHeight);
+                var squareMin = basePos;
+                var squareMax = squareMin + boxSize;
+
+                drawList.AddRectFilled(squareMin, squareMax, ImGuiHelper.Color(info.BgColor));
+
+                var textSize = ImGui.CalcTextSize(abbrev);
+                var textPos = squareMin + (boxSize - textSize) * 0.5f;
+                drawList.AddText(textPos, ImGuiHelper.Color(info.FtColor), abbrev);
+
+                basePos.X += boxSize.X;
+            }
+
+            nextRowTopY += fixedHeight + rowGap;
+        }
+
+        private readonly struct FontScaleScope : IDisposable
+        {
+            private readonly ImFontPtr _font;
+            private readonly float _prevScale;
+            public FontScaleScope(float scale)
+            {
+                _font = ImGui.GetFont();
+                _prevScale = _font.Scale;
+                _font.Scale = _prevScale * scale;
+                ImGui.PushFont(_font);
+            }
+            public void Dispose()
+            {
+                // PopFont rebinds the previous font and recomputes its size from Scale. Restore
+                // the shared font first so this scope cannot resize later GameHelper windows.
+                _font.Scale = _prevScale;
+                ImGui.PopFont();
+            }
+        }
+
+        private void MoveMapGroup(int index, int direction)
+        {
+            if (index < 0 || index >= Settings.MapGroups.Count)
+                return;
+
+            int to = index + direction;
+            if (to < 0 || to >= Settings.MapGroups.Count)
+                return;
+
+            var item = Settings.MapGroups[index];
+            Settings.MapGroups.RemoveAt(index);
+            Settings.MapGroups.Insert(to, item);
+        }
+
+        private void DeleteMapGroup(int index)
+        {
+            if (index < 0 || index >= Settings.MapGroups.Count)
+                return;
+
+            Settings.MapGroups.RemoveAt(index);
+        }
+
+        private static void ColorSwatch(string label, ref Vector4 color)
+        {
+            if (ImGui.ColorButton(label, color))
+                ImGui.OpenPopup(label);
+
+            if (ImGui.BeginPopup(label))
+            {
+                ImGui.ColorPicker4(label, ref color);
+                ImGui.EndPopup();
+            }
+        }
+
+        private static bool TriangleButton(string id, float buttonSize, Vector4 color, bool isUp)
+        {
+            var pressed = ImGui.Button(id, new Vector2(buttonSize, buttonSize));
+            var drawList = ImGui.GetWindowDrawList();
+            var pos = ImGui.GetItemRectMin();
+            var triSize = buttonSize * 0.5f;
+            var center = new Vector2(pos.X + buttonSize * 0.5f, pos.Y + buttonSize * 0.5f);
+
+            Vector2 p1, p2, p3;
+            if (isUp)
+            {
+                p1 = new Vector2(center.X, center.Y - triSize * 0.5f);
+                p2 = new Vector2(center.X - triSize * 0.5f, center.Y + triSize * 0.5f);
+                p3 = new Vector2(center.X + triSize * 0.5f, center.Y + triSize * 0.5f);
+            }
+            else
+            {
+                p1 = new Vector2(center.X - triSize * 0.5f, center.Y - triSize * 0.5f);
+                p2 = new Vector2(center.X + triSize * 0.5f, center.Y - triSize * 0.5f);
+                p3 = new Vector2(center.X, center.Y + triSize * 0.5f);
+            }
+
+            drawList.AddTriangleFilled(p1, p2, p3, ImGuiHelper.Color(color));
+
+            return pressed;
+        }
+
+        static bool IsPrintableUnicode(string str)
+        {
+            if (string.IsNullOrEmpty(str))
+                return false;
+
+            if (str.All(ch => ch == '?' || char.IsWhiteSpace(ch)))
+                return false;
+
+            foreach (var rune in str.EnumerateRunes())
+            {
+                if (rune.Value == 0xFFFD)
+                    return false;
+
+                var cat = Rune.GetUnicodeCategory(rune);
+                switch (cat)
+                {
+                    case UnicodeCategory.Control:
+                    case UnicodeCategory.Format:
+                    case UnicodeCategory.Surrogate:
+                    case UnicodeCategory.PrivateUse:
+                    case UnicodeCategory.OtherNotAssigned:
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static string NormalizeName(string s) =>
+            string.IsNullOrWhiteSpace(s)
+                ? s
+                : CollapseWhitespace(s.Replace('\u00A0', ' ').Trim());
+
+        private static string CollapseWhitespace(string s)
+        {
+            if (string.IsNullOrEmpty(s))
+                return s;
+
+            var sb = new StringBuilder(s.Length);
+            bool prevSpace = false;
+            foreach (var ch in s)
+            {
+                bool isSpace = char.IsWhiteSpace(ch);
+                if (isSpace)
+                {
+                    if (!prevSpace) sb.Append(' ');
+                }
+                else
+                {
+                    sb.Append(ch);
+                }
+                prevSpace = isSpace;
+            }
+
+            return sb.ToString();
+        }
+
+        private static bool InventoryPanel()
+        {
+            return Core.States.InGameStateObject.GameUi.RightPanel.IsVisible;
+        }
+
+        private static void CategorizeContents(IEnumerable<string> raws,
+            Dictionary<string, ContentInfo> tagMap,
+            Dictionary<string, ContentInfo> plainMap,
+            out List<ContentInfo> flags,
+            out List<ContentInfo> contents)
+        {
+            flags = [];
+            contents = [];
+            foreach (var raw in raws)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                    continue;
+
+                var info = MatchContent(NormalizeName(raw), tagMap, plainMap);
+                if (info is null || !info.Show)
+                    continue;
+
+                if (info.IsFlag) flags.Add(info);
+                else contents.Add(info);
+            }
+        }
+
+        private void DrawContentIcons(ImDrawListPtr drawList, IReadOnlyList<string> iconsToDraw, float centerX,
+            float labelTopY, float uiScale)
+        {
+            var icons = new List<(IntPtr Ptr, float W)>();
+            float height = MathF.Max(8f, Settings.ContentIconSize * uiScale);
+            foreach (var basename in iconsToDraw)
+            {
+                if (!TryGetIcon(basename, out var ptr, out var w, out var h)) continue;
+                icons.Add((ptr, height * w / Math.Max(1, h)));
+            }
+            if (icons.Count == 0) return;
+            float gap = 4f * uiScale;
+            float width = icons.Sum(icon => icon.W) + gap * (icons.Count - 1);
+            float x = centerX - width * 0.5f;
+            float y = labelTopY - height - (4f * uiScale);
+            foreach (var icon in icons)
+            {
+                drawList.AddImage(icon.Ptr, new Vector2(x, y), new Vector2(x + icon.W, y + height));
+                x += icon.W + gap;
+            }
+        }
+
+        private bool TryGetIcon(string basename, out IntPtr ptr, out int w, out int h)
+        {
+            if (IconCache.TryGetValue(basename, out var cached))
+            { ptr = cached.Ptr; w = cached.W; h = cached.H; return ptr != IntPtr.Zero; }
+            ptr = IntPtr.Zero; w = h = 0;
+            var file = Path.Join(DllDirectory, "icons", basename + ".png");
+            if (!File.Exists(file)) return false;
+            Core.Overlay.AddOrGetImagePointer(file, false, out ptr, out var iw, out var ih);
+            w = (int)iw; h = (int)ih;
+            IconCache[basename] = (ptr, w, h);
+            return ptr != IntPtr.Zero;
+        }
+
+        private static bool HasAtlasContent(NodeData node, string text)
+        {
+            return node.ContentDisplay.Any(content => content.Contains(text, StringComparison.OrdinalIgnoreCase)) ||
+                   node.RawContents.Any(content => content.Contains(text, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool MatchesCategory(MapGroupSettings category, NodeData node, string mapName,
+            bool searchActive, bool matchesSearch)
+        {
+            if (category.Maps.Any(map => NormalizeName(map).Equals(mapName, StringComparison.OrdinalIgnoreCase)))
+                return true;
+
+            bool Enabled(string label) => category.BuiltInTargets.TryGetValue(label, out var enabled) && enabled;
+            bool Named() => category.BuiltInTargets.Any(target => target.Value
+                && NormalizeName(target.Key).Equals(mapName, StringComparison.OrdinalIgnoreCase));
+
+            return category.BuiltInKey switch
+            {
+                "search" => Enabled("Current search query") && searchActive && matchesSearch,
+                "corrupted_nexus" => Enabled("Corrupted Nexus content") && IsCorruptedNexus(node),
+                "grand_mirror" => Enabled("Grand Mirror content") && HasAtlasContent(node, "Grand Mirror"),
+                "" => false,
+                _ => Named(),
+            };
+        }
+
+        private Vector4 CategoryPathColor(string builtInKey, Vector4 fallback)
+        {
+            var category = Settings.MapGroups.FirstOrDefault(group => group.BuiltInKey == builtInKey);
+            return category == null ? fallback : MostColorfulColor(category.FontColor, category.BackgroundColor);
+        }
+
+        private static Vector4 MostColorfulColor(Vector4 foreground, Vector4 background)
+        {
+            static float Chroma(Vector4 color) =>
+                MathF.Max(color.X, MathF.Max(color.Y, color.Z)) - MathF.Min(color.X, MathF.Min(color.Y, color.Z));
+            static float Luminance(Vector4 color) =>
+                (0.2126f * color.X) + (0.7152f * color.Y) + (0.0722f * color.Z);
+
+            var foregroundChroma = Chroma(foreground);
+            var backgroundChroma = Chroma(background);
+            if (MathF.Abs(foregroundChroma - backgroundChroma) > 0.001f)
+                return backgroundChroma > foregroundChroma ? background : foreground;
+
+            return Luminance(background) > Luminance(foreground) ? background : foreground;
+        }
+
+        private static bool MatchesSearch(NodeData node, string mapName, string searchTerm)
+        {
+            return mapName.Contains(searchTerm, StringComparison.OrdinalIgnoreCase) ||
+                   HasAtlasContent(node, searchTerm);
+        }
+
+        private static bool IsCorruptedNexus(NodeData node)
+        {
+            return !node.Tags.Exists(tag => string.Equals(tag, "arbiter", StringComparison.OrdinalIgnoreCase)) &&
+                   HasAtlasContent(node, "Corruption") &&
+                   HasAtlasContent(node, "Powerful Map Boss");
+        }
+
+        private static ContentInfo MatchContent(string contentName,
+            Dictionary<string, ContentInfo> tagMap,
+            Dictionary<string, ContentInfo> plainMap)
+        {
+            if (string.IsNullOrWhiteSpace(contentName))
+                return null;
+
+            var normalized = contentName.Replace("\u00A0", " ").Trim();
+
+            int lb = normalized.IndexOf('[');
+            int rb = lb >= 0 ? normalized.IndexOf(']', lb + 1) : -1;
+            if (lb >= 0 && rb > lb + 1)
+            {
+                var inside = normalized.Substring(lb + 1, rb - lb - 1);
+                var pipe = inside.IndexOf('|');
+                var tag = (pipe >= 0 ? inside[..pipe] : inside).Trim();
+
+                if (tagMap.TryGetValue(tag, out var tagInfo))
+                    return tagInfo;
+
+                if (plainMap.TryGetValue(tag, out var tagAsPlain))
+                    return tagAsPlain;
+            }
+
+            foreach (var map in plainMap)
+            {
+                if (normalized.Contains(map.Key, StringComparison.OrdinalIgnoreCase))
+                    return map.Value;
+            }
+
+            foreach (var tag in tagMap)
+            {
+                if (normalized.Contains(tag.Key, StringComparison.OrdinalIgnoreCase))
+                    return tag.Value;
+            }
+
+            return null;
+        }
+
+        private void ApplyBiomeOverrides()
+        {
+            foreach (var entry in Settings.BiomeOverrides)
+            {
+                if (Biomes.TryGetValue(entry.Key, out var info))
+                {
+                    var ov = entry.Value;
+                    if (ov.BorderColor.HasValue)
+                        info.BorderColor = [ov.BorderColor.Value.X, ov.BorderColor.Value.Y, ov.BorderColor.Value.Z, ov.BorderColor.Value.W];
+
+                    if (ov.Show.HasValue)
+                        info.Show = ov.Show.Value;
+                }
+            }
+        }
+
+        private void ApplyContentOverrides()
+        {
+            foreach (var entry in Settings.ContentOverrides)
+            {
+                if (MapTags.TryGetValue(entry.Key, out var info) ||
+                    MapPlain.TryGetValue(entry.Key, out info))
+                {
+                    var ov = entry.Value;
+                    if (ov.BackgroundColor.HasValue)
+                        info.BackgroundColor = [ov.BackgroundColor.Value.X, ov.BackgroundColor.Value.Y, ov.BackgroundColor.Value.Z, ov.BackgroundColor.Value.W];
+
+                    if (ov.FontColor.HasValue)
+                        info.FontColor = [ov.FontColor.Value.X, ov.FontColor.Value.Y, ov.FontColor.Value.Z, ov.FontColor.Value.W];
+
+                    if (ov.Show.HasValue)
+                        info.Show = ov.Show.Value;
+
+                    if (!string.IsNullOrEmpty(ov.Abbrev))
+                        info.Abbrev = ov.Abbrev;
+                }
+            }
+        }
+
+        private static bool ColorsEqual(Vector4 a, Vector4 b, float eps = 0.001f)
+        {
+            return Math.Abs(a.X - b.X) < eps &&
+                   Math.Abs(a.Y - b.Y) < eps &&
+                   Math.Abs(a.Z - b.Z) < eps &&
+                   Math.Abs(a.W - b.W) < eps;
+        }
+
+        private static void PathRow(string label, ref bool enabled, ref Vector4 color, ref int maxHops)
+        {
+            ImGui.Checkbox($"##{label}Enabled", ref enabled);
+            ImGui.SameLine();
+            ColorSwatch($"##{label}Color", ref color);
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(80);
+            ImGui.SliderInt($"##{label}Hops", ref maxHops, 1, 200);
+            ImGuiHelper.ToolTip("Maximum path length in maps to clear.");
+            ImGui.SameLine();
+            ImGui.Text(label);
+        }
+
+        private void DrawUnifiedCategories()
+        {
+            for (int i = 0; i < Settings.MapGroups.Count; i++)
+            {
+                var category = Settings.MapGroups[i];
+                ImGui.PushID(i);
+                ImGui.Checkbox("##route", ref category.DrawPath);
+                ImGui.SameLine();
+                ColorSwatch("##pathText", ref category.FontColor);
+                ImGuiHelper.ToolTip("Node-text color. The path automatically uses the more colorful of the text and background colors.");
+                ImGui.SameLine();
+                ColorSwatch("##background", ref category.BackgroundColor);
+                ImGuiHelper.ToolTip("Node background color. The path automatically uses the more colorful of the text and background colors.");
+                ImGui.SameLine();
+                ImGui.SetNextItemWidth(75);
+                ImGui.SliderInt("##hops", ref category.MaxHops, 1, 200);
+                ImGui.SameLine();
+                bool open = ImGui.TreeNode($"{category.Name}##category");
+                if (open)
+                {
+                    ImGui.Indent(16f);
+                    if (ImGui.SmallButton("Up") && i > 0) MoveMapGroup(i, -1);
+                    ImGui.SameLine();
+                    if (ImGui.SmallButton("Down") && i + 1 < Settings.MapGroups.Count) MoveMapGroup(i, 1);
+                    if (string.IsNullOrEmpty(category.BuiltInKey))
+                    {
+                        ImGui.SetNextItemWidth(260);
+                        ImGui.InputText("Category name", ref category.Name, 256);
+                    }
+
+                    var targetNames = category.BuiltInTargets.Keys.ToList();
+                    foreach (var target in targetNames)
+                    {
+                        bool enabled = category.BuiltInTargets[target];
+                        if (ImGui.Checkbox($"{target}##fixed", ref enabled)) category.BuiltInTargets[target] = enabled;
+                    }
+
+                    for (int j = 0; j < category.Maps.Count; j++)
+                    {
+                        var map = category.Maps[j];
+                        ImGui.SetNextItemWidth(260);
+                        if (ImGui.InputTextWithHint($"##map{j}", "map name", ref map, 256)) category.Maps[j] = map;
+                        ImGui.SameLine();
+                        if (ImGui.SmallButton($"Remove##map{j}")) { category.Maps.RemoveAt(j); break; }
+                    }
+                    if (ImGui.SmallButton("Add map")) category.Maps.Add(string.Empty);
+
+                    if (string.IsNullOrEmpty(category.BuiltInKey))
+                    {
+                        ImGui.SameLine();
+                        if (ImGui.SmallButton("Delete category"))
+                        {
+                            Settings.MapGroups.RemoveAt(i);
+                            ImGui.Unindent(16f);
+                            ImGui.TreePop();
+                            ImGui.PopID();
+                            break;
+                        }
+                    }
+                    ImGui.Unindent(16f);
+                    ImGui.TreePop();
+                }
+                ImGui.PopID();
+            }
+
+            ImGui.InputTextWithHint("##newCategory", "new category name", ref Settings.GroupNameInput, 256);
+            ImGui.SameLine();
+            if (ImGui.Button("Add category") && !string.IsNullOrWhiteSpace(Settings.GroupNameInput))
+            {
+                Settings.MapGroups.Add(new MapGroupSettings(Settings.GroupNameInput.Trim(), Settings.DefaultBackgroundColor, Settings.DefaultFontColor));
+                Settings.GroupNameInput = string.Empty;
+            }
+        }
+
+        [DllImport("user32.dll")]
+        private static extern nint GetForegroundWindow();
+
+    }
+}

@@ -1,0 +1,642 @@
+
+        // Chain weight = sum of the user's reward weights over every predicted mod on the chain
+        // (both mods of a two-mod node count). Recomputed + re-sorted only when the weights or
+        // the chain set change; ordering is weight DESC, then the path text for stability.
+        private void SortPlannerChains()
+        {
+            var weights = Settings.RitualRewardWeights;
+            foreach (var c in plannerChains)
+            {
+                int w = 0;
+                for (int k = 0; k < c.ShortMods.Count; k++)
+                {
+                    if (weights.TryGetValue(c.ShortMods[k], out var w1))
+                        w += w1;
+                    if (c.ShortMods2[k] != null && weights.TryGetValue(c.ShortMods2[k], out var w2))
+                        w += w2;
+                }
+
+                c.Weight = w;
+            }
+
+            plannerChains.Sort((a, b) => a.Weight != b.Weight
+                ? b.Weight.CompareTo(a.Weight)
+                : string.Compare(a.PathLine, b.PathLine, StringComparison.OrdinalIgnoreCase));
+            plannerChainsWeightsVersion = plannerWeightsVersion;
+        }
+
+        // Enumerate all chains from every root. Cached by (lineId, depth, committed, roots);
+        // rebuilt when the committed line or the eligible-start set changes.
+        private void BuildPlannerChains(IntPtr panel)
+        {
+            if (panel == IntPtr.Zero)
+                return;
+            EnsureRitualPool();
+            if (ritualPool == null || ritualPool.Count == 0)
+                return;
+
+            // Roots: while a line is being drawn its committed frontier is the only root. Before
+            // the first pick, the panel's pending vector is the game's authoritative selectable
+            // set. AtlasPanel's click handler rejects any grid absent from this vector, and it is
+            // populated for both the initial quest choice and later/repeat Rites.
+            var committed = ReadGridVector(IntPtr.Add(panel, PanelCommittedVecOffset));
+            int committedReal = committed.Count;
+            plannerLineActive = committedReal > 0;
+            var candTable = ReadCandidateTable(panel,
+                plannerLineActive ? committed[^1] : (StdTuple2D<int>?)null);
+
+            // Ineligible nodes (same conservative set as BuildRitualPredictions): they keep
+            // their candIdx rank but can't join the line. Also build grid → display name.
+            var blocked = new HashSet<StdTuple2D<int>>();
+            var gridName = new Dictionary<StdTuple2D<int>, string>(nodeCache.Count);
+            foreach (var nd in nodeCache)
+            {
+                gridName[nd.GridPosition] = nd.Drawable ? nd.MapName : "???";
+                if (nd.State == AtlasNodeState.CompletedBase
+                    || string.Equals(nd.Type, "unique", StringComparison.OrdinalIgnoreCase)
+                    || nd.Tags.Contains("tower", StringComparer.OrdinalIgnoreCase)
+                    || nd.Tags.Contains("hideout", StringComparer.OrdinalIgnoreCase))
+                    blocked.Add(nd.GridPosition);
+            }
+
+            var roots = new List<StdTuple2D<int>>();
+            if (plannerLineActive)
+            {
+                roots.Add(committed[^1]);
+            }
+            else
+            {
+                roots.AddRange(ReadGridVector(IntPtr.Add(panel, PanelPendingVecOffset),
+                        Math.Max(64, nodeCache.Count))
+                    .Where(g => !blocked.Contains(g))
+                    .Distinct());
+            }
+
+            roots.Sort((a, b) => a.X != b.X ? a.X.CompareTo(b.X) : a.Y.CompareTo(b.Y));
+            plannerStartCount = roots.Count;
+            if (roots.Count == 0)
+            {
+                plannerChains.Clear();
+                plannerSig = null;
+                return;
+            }
+
+            int prefixCount = plannerLineActive ? committedReal : 1;
+            uint lineId = Read<uint>(IntPtr.Add(panel, PanelLineIdOffset));
+
+            var stats = ReadRitualStats(panel);
+            if (stats.Count == 0)
+            {
+                plannerChains.Clear();
+                plannerSig = null;
+                return;
+            }
+
+            int addl = stats.GetValueOrDefault(StatAdditionalMaps);
+            int lineLen = RitualBaseLineLength + Math.Max(0, addl);
+            if (TryReadRitualPickCounter(out var picksLeft))
+                lineLen = committedReal + picksLeft;
+            int maxDepth = Math.Max(0, lineLen - prefixCount);
+            int secondChance = stats.GetValueOrDefault(StatSecondModChance);
+
+            var sigSb = new StringBuilder();
+            sigSb.Append(lineId).Append('#').Append(maxDepth);
+            AppendRitualStatsSignature(sigSb, stats);
+            foreach (var g in committed)
+                sigSb.Append(';').Append(g.X).Append(',').Append(g.Y);
+            foreach (var g in roots)
+                sigSb.Append('|').Append(g.X).Append(',').Append(g.Y);
+            var sig = sigSb.ToString();
+            if (sig == plannerSig)
+                return;
+            plannerSig = sig;
+            plannerChains.Clear();
+            plannerEnumerated = 0;
+            plannerCapped = false;
+
+            var pool = new List<RitualRow>(ritualPool.Count);
+            foreach (var row in ritualPool)
+            {
+                if (row.W <= 0) continue;
+                // ConditionStat stores a Stats.dat row; the runtime table uses row + 1.
+                if (row.Cond == 0 || stats.ContainsKey(row.Cond + 1))
+                    pool.Add(row);
+            }
+
+            if (pool.Count == 0 || maxDepth <= 0)
+            {
+                PrunePlannerSelection();
+                return;
+            }
+
+            // Every start shares the same lineId + pool, and a roll depends only on
+            // (committedCount, candIdx) — memoized, the whole enumeration rolls ≤ ~40 times.
+            var rollMemo = new Dictionary<(uint cc, uint ci), (string First, string Second)>();
+            (string First, string Second) Roll(uint cc, uint ci)
+            {
+                if (!rollMemo.TryGetValue((cc, ci), out var t))
+                    rollMemo[(cc, ci)] = t = PredictMods(lineId, cc, ci, pool, secondChance);
+                return t;
+            }
+
+            // Fair share of the global cap per start, so a branchy early start can't starve
+            // the rest of the atlas out of the list.
+            int perStart = Math.Max(32, PlannerMaxPaths / roots.Count);
+            int startEmitted = 0;
+
+            var path = new List<StdTuple2D<int>>(prefixCount + maxDepth);
+            var mods = new List<(string First, string Second)>();
+            var visited = new HashSet<StdTuple2D<int>>();
+
+            void Emit()
+            {
+                // Game reach check (ritualLineReachCheck 140b775f0): a node is clickable only if
+                // the line can still be completed through it — so a branch that dead-ends short
+                // of full length can never be walked in-game and must not be listed.
+                if (mods.Count < maxDepth)
+                    return;
+                plannerEnumerated++;
+                if (plannerChains.Count >= PlannerMaxPaths || startEmitted >= perStart)
+                {
+                    plannerCapped = true;
+                    return;
+                }
+
+                startEmitted++;
+
+                var nodes = path.GetRange(prefixCount - 1, path.Count - prefixCount + 1);
+                var keySb = new StringBuilder();
+                var nameSb = new StringBuilder();
+                foreach (var g in nodes)
+                {
+                    keySb.Append(g.X).Append(',').Append(g.Y).Append('|');
+                    if (nameSb.Length > 0) nameSb.Append("  >  ");
+                    nameSb.Append(gridName.TryGetValue(g, out var nm) ? nm : "???");
+                }
+
+                var shorts = new List<string>(mods.Count);
+                var shorts2 = new List<string>(mods.Count);
+                var modSb = new StringBuilder();
+                for (int k = 0; k < mods.Count; k++)
+                {
+                    var s = ShortModLabel(mods[k].First);
+                    var s2 = mods[k].Second == null ? null : ShortModLabel(mods[k].Second);
+                    shorts.Add(s);
+                    shorts2.Add(s2);
+                    if (modSb.Length > 0) modSb.Append("   -   ");
+                    modSb.Append(s);
+                    if (s2 != null) modSb.Append(" + ").Append(s2);
+                }
+
+                plannerChains.Add(new PlannerChain
+                {
+                    Key = keySb.ToString(),
+                    Nodes = nodes,
+                    ShortMods = shorts,
+                    ShortMods2 = shorts2,
+                    PathLine = nameSb.ToString(),
+                    ModsLine = modSb.ToString(),
+                });
+            }
+
+            void Dfs(StdTuple2D<int> node, int depth)
+            {
+                if (depth >= maxDepth || plannerChains.Count >= PlannerMaxPaths
+                    || startEmitted >= perStart)
+                {
+                    Emit();
+                    return;
+                }
+
+                if (!candTable.TryGetValue(node, out var raw) || raw.Count == 0)
+                {
+                    Emit();
+                    return;
+                }
+
+                var cands = raw.Where(c => !visited.Contains(c))
+                               .OrderBy(c => c.X).ThenBy(c => c.Y).ToList();
+                uint cc = (uint)(prefixCount + depth);
+                bool any = false;
+                for (int i = 0; i < cands.Count && plannerChains.Count < PlannerMaxPaths
+                    && startEmitted < perStart; i++)
+                {
+                    var cand = cands[i];
+                    if (blocked.Contains(cand))
+                        continue;                 // holds rank i, but can't join the line
+                    var roll = Roll(cc, (uint)i);
+                    if (string.IsNullOrEmpty(roll.First))
+                        continue;
+                    any = true;
+                    path.Add(cand);
+                    mods.Add(roll);
+                    visited.Add(cand);
+                    Dfs(cand, depth + 1);
+                    visited.Remove(cand);
+                    mods.RemoveAt(mods.Count - 1);
+                    path.RemoveAt(path.Count - 1);
+                }
+
+                if (!any)
+                    Emit();
+            }
+
+            foreach (var root in roots)
+            {
+                path.Clear();
+                mods.Clear();
+                visited.Clear();
+                if (plannerLineActive)
+                {
+                    path.AddRange(committed);
+                    visited.UnionWith(committed);
+                }
+                else
+                {
+                    path.Add(root);
+                    visited.Add(root);
+                }
+
+                startEmitted = 0;
+                Dfs(root, 0);
+                if (plannerChains.Count >= PlannerMaxPaths)
+                    break;
+            }
+
+            this.SortPlannerChains();
+            PrunePlannerSelection();
+        }
+
+        // Re-home selections whose chain key vanished. When the line advances ALONG a selected
+        // route, the re-enumeration roots at the new frontier so the same remaining route gets a
+        // shorter key (the old key minus its walked prefix) — carry the palette slot onto that
+        // suffix chain instead of dropping it, so the highlight survives drawing the line.
+        // Selections with no suffix heir (different start / route broken) are dropped.
+        private void PrunePlannerSelection()
+        {
+            if (plannerSelected.Count == 0)
+                return;
+            var alive = new HashSet<string>(plannerChains.Count);
+            foreach (var c in plannerChains)
+                alive.Add(c.Key);
+            var dead = plannerSelected.Keys.Where(k => !alive.Contains(k)).ToList();
+            foreach (var k in dead)
+            {
+                var slot = plannerSelected[k];
+                plannerSelected.Remove(k);
+
+                string heir = null;
+                foreach (var c in plannerChains)
+                {
+                    // Suffix match on whole "x,y|" tokens (guard against "12,3|" vs "2,3|").
+                    if (c.Key.Length >= k.Length || !k.EndsWith(c.Key, StringComparison.Ordinal))
+                        continue;
+                    if (k[k.Length - c.Key.Length - 1] != '|')
+                        continue;
+                    if (plannerSelected.ContainsKey(c.Key))
+                        continue;
+                    if (heir == null || c.Key.Length > heir.Length)
+                        heir = c.Key;
+                }
+
+                if (heir != null)
+                    plannerSelected[heir] = slot;
+            }
+        }
+
+        private int NextPaletteSlot()
+        {
+            var used = new HashSet<int>(plannerSelected.Values);
+            for (int s = 0; ; s++)
+                if (!used.Contains(s))
+                    return s;
+        }
+
+        // Map overlay for the selected chains: a ray from the player marker to the chain's start,
+        // the route polyline, and a reward pill at every picked node.
+        private void DrawPlannerOverlay(ImDrawListPtr drawList, Vector2 playerLocation, float uiScale)
+        {
+            if (plannerSelected.Count == 0 || plannerChains.Count == 0)
+                return;
+
+            var needed = new HashSet<StdTuple2D<int>>();
+            foreach (var c in plannerChains)
+                if (plannerSelected.ContainsKey(c.Key))
+                    foreach (var g in c.Nodes)
+                        needed.Add(g);
+            if (needed.Count == 0)
+                return;
+
+            var centers = new Dictionary<StdTuple2D<int>, Vector2>(needed.Count);
+            foreach (var nd in nodeCache)
+            {
+                if (!needed.Contains(nd.GridPosition))
+                    continue;
+                var ui = Core.States.InGameStateObject.GameUi.Atlas[nd.Index];
+                if (ui != null)
+                    centers[nd.GridPosition] = ui.Position + ui.Size * 0.5f;
+            }
+
+            drawList.ChannelsSetCurrent(ChannelLines);
+            float th = MathF.Max(2f, 2.5f * uiScale);
+            // The ray is a "where to go" pointer for far-off starts; once the start is near
+            // (< 70% of the screen away — the route lines themselves are already in view)
+            // it is just clutter, so only long rays draw.
+            var disp = ImGui.GetIO().DisplaySize;
+            float rayMinLen = 0.7f * MathF.Min(disp.X, disp.Y);
+            foreach (var c in plannerChains)
+            {
+                if (!plannerSelected.TryGetValue(c.Key, out var slot))
+                    continue;
+                var col = ImGuiHelper.Color(PlannerPalette[slot % PlannerPalette.Length]);
+                if (!centers.TryGetValue(c.Nodes[0], out var startC))
+                    continue;
+                if (Vector2.Distance(playerLocation, startC) >= rayMinLen)
+                    drawList.AddLine(playerLocation, startC, col, th);   // ray to the chain's start
+
+                // Ring on the start node — otherwise the route polyline has no readable direction.
+                drawList.AddCircle(startC, 16f * uiScale, col, 0, th);
+                drawList.AddCircle(startC, 20f * uiScale, col, 0, MathF.Max(1f, th * 0.5f));
+                var prev = startC;
+                for (int i = 1; i < c.Nodes.Count; i++)
+                {
+                    if (!centers.TryGetValue(c.Nodes[i], out var pc))
+                        continue;
+                    drawList.AddLine(prev, pc, col, th);
+                    prev = pc;
+                }
+            }
+
+            drawList.ChannelsSetCurrent(ChannelLabels);
+            var pillBg = ImGuiHelper.Color(new Vector4(0.05f, 0.05f, 0.05f, 0.92f));
+            foreach (var c in plannerChains)
+            {
+                if (!plannerSelected.TryGetValue(c.Key, out var slot))
+                    continue;
+                var colV = PlannerPalette[slot % PlannerPalette.Length];
+                var col = ImGuiHelper.Color(colV);
+                for (int i = 1; i < c.Nodes.Count; i++)
+                {
+                    if (!centers.TryGetValue(c.Nodes[i], out var pc))
+                        continue;
+                    var label = c.ShortMods2[i - 1] == null
+                        ? c.ShortMods[i - 1]
+                        : c.ShortMods[i - 1] + " + " + c.ShortMods2[i - 1];
+                    var ts = ImGui.CalcTextSize(label);
+                    var pad = new Vector2(4, 2) * uiScale;
+                    var pos = new Vector2(pc.X - ts.X * 0.5f, pc.Y - ts.Y - 12f * uiScale);
+                    drawList.AddRectFilled(pos - pad, pos + ts + pad, pillBg, 3f * uiScale);
+                    drawList.AddRect(pos - pad, pos + ts + pad, col, 3f * uiScale);
+                    drawList.AddText(pos, col, label);
+                }
+            }
+        }
+
+        // The planner window itself (normal-sized font — drawn outside the overlay FontScaleScope;
+        // its own text scale is the user-set RitualPlannerFontScale).
+        private void DrawPlannerWindow()
+        {
+            using var _ = new FontScaleScope(Math.Clamp(Settings.RitualPlannerFontScale, 0.5f, 3.0f));
+
+            ImGui.SetNextWindowSize(new Vector2(760, 500), ImGuiCond.FirstUseEver);
+            bool open = true;
+            if (!ImGui.Begin(this.Loc.Title("atlas.planner_title", "Head of the king Rewards", "AtlasRitualPlanner"), ref open))
+            {
+                ImGui.End();
+                return;
+            }
+
+            if (!open)
+                Settings.ShowRitualPlanner = false;   // X closes until re-enabled in settings
+
+            // Persisted reward filter: a multi-select dropdown over every reward the pool can
+            // roll; a chain matches when ANY selected reward is in it. Stored as '|'-joined
+            // short labels so it survives restarts.
+            EnsureRewardOptions();
+            if (plannerChainsWeightsVersion != plannerWeightsVersion)
+                this.SortPlannerChains();   // weights edited in settings — re-rank the cached chains
+            var selected = new HashSet<string>(
+                (Settings.RitualRewardFilter ?? string.Empty)
+                    .Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+                StringComparer.OrdinalIgnoreCase);
+            string preview = selected.Count == 0
+                ? this.L("atlas.planner_filter_hint", "filter by desired rewards (any match shows the path)…")
+                : string.Join(", ", plannerRewardOptions.Where(selected.Contains));
+            ImGui.SetNextItemWidth(MathF.Max(120f, ImGui.GetContentRegionAvail().X - 70f));
+            bool filterChanged = false;
+            if (ImGui.BeginCombo("##plannerFilter", preview, ImGuiComboFlags.HeightLargest))
+            {
+                foreach (var opt in plannerRewardOptions)
+                {
+                    bool on = selected.Contains(opt);
+                    if (ImGui.Checkbox(opt, ref on))
+                    {
+                        if (on) selected.Add(opt);
+                        else selected.Remove(opt);
+                        filterChanged = true;
+                    }
+                }
+
+                ImGui.EndCombo();
+            }
+
+            ImGui.SameLine();
+            if (ImGui.Button(this.L("atlas.planner_clear", "Clear")) && selected.Count > 0)
+            {
+                selected.Clear();
+                filterChanged = true;
+            }
+
+            if (filterChanged)
+                Settings.RitualRewardFilter = string.Join("|", plannerRewardOptions.Where(selected.Contains));
+
+            // Root summary: the drawn line's frontier, or how many possible starts are listed.
+            if (plannerLineActive && plannerChains.Count > 0)
+                ImGui.TextUnformatted($"{this.L("atlas.planner_start", "Start:")} {GridDisplayName(plannerChains[0].Nodes[0])}");
+            else
+                ImGui.TextDisabled($"{this.L("atlas.planner_starts", "Possible starts:")} {plannerStartCount}");
+
+            // Filter + count, then rows.
+            var visible = new List<PlannerChain>(Math.Min(plannerChains.Count, PlannerMaxRows));
+            int matchTotal = 0;
+            foreach (var c in plannerChains)
+            {
+                // Ticked chains always stay listed — a route being walked must not drop out when
+                // the reward that matched the filter was on an already-committed node.
+                bool isSelected = plannerSelected.ContainsKey(c.Key);
+                if (!isSelected && selected.Count > 0)
+                {
+                    bool wantTwo = selected.Contains(TwoModFilterOption);
+                    bool ok = false;
+                    for (int k = 0; k < c.ShortMods.Count && !ok; k++)
+                        ok = selected.Contains(c.ShortMods[k])
+                            || (c.ShortMods2[k] != null
+                                && (wantTwo || selected.Contains(c.ShortMods2[k])));
+
+                    if (!ok)
+                        continue;
+                }
+
+                matchTotal++;
+                if (visible.Count < PlannerMaxRows)
+                    visible.Add(c);
+                else if (isSelected)
+                    visible.Add(c);   // never row-cap a ticked chain out of sight
+            }
+
+            var counts = $"{this.L("atlas.planner_shown", "Shown:")} {visible.Count}"
+                + (matchTotal > visible.Count ? $" ({this.L("atlas.planner_of", "of")} {matchTotal})" : string.Empty)
+                + $"  |  {this.L("atlas.planner_chains", "chains:")} {plannerChains.Count}"
+                + (plannerCapped ? $" ({this.L("atlas.planner_capped", "capped")})" : string.Empty);
+            ImGui.TextDisabled(counts);
+            ImGui.Separator();
+
+            ImGui.BeginChild("##plannerRows");
+            var modColor = new Vector4(0.45f, 0.75f, 1f, 1f);
+            for (int i = 0; i < visible.Count; i++)
+            {
+                var c = visible[i];
+                bool sel = plannerSelected.ContainsKey(c.Key);
+                if (ImGui.Checkbox($"##plannerSel{i}", ref sel))
+                {
+                    if (sel)
+                        plannerSelected[c.Key] = NextPaletteSlot();
+                    else
+                        plannerSelected.Remove(c.Key);
+                }
+
+                ImGui.SameLine();
+                if (plannerSelected.TryGetValue(c.Key, out var slot))
+                {
+                    ImGui.ColorButton($"##plannerCol{i}", PlannerPalette[slot % PlannerPalette.Length],
+                        ImGuiColorEditFlags.NoTooltip | ImGuiColorEditFlags.NoDragDrop, new Vector2(14, 14));
+                    ImGui.SameLine();
+                }
+
+                ImGui.BeginGroup();
+                ImGui.TextUnformatted(c.PathLine);
+                if (c.Weight != 0)
+                {
+                    ImGui.SameLine();
+                    ImGui.TextDisabled($"[{c.Weight:+0;-0}]");
+                }
+
+                ImGui.TextColored(modColor, c.ModsLine);
+                ImGui.EndGroup();
+                ImGui.Separator();
+            }
+
+            ImGui.EndChild();
+            ImGui.End();
+        }
+
+        // RE ground-truth collector: snapshot the ritual atlas line to config/ritual_roll_log.jsonl.
+        // One JSON line per distinct (lineId + committed grids + each line-node's rolled mod text)
+        // state. Committed nodes carry posIdx = their index; the pending set are the next candidates
+        // (posIdx = committed count). Only runs while a line exists, so idle frames cost one read.
+        private void LogRitualSnapshot(IntPtr panel)
+        {
+            if (panel == IntPtr.Zero)
+                return;
+
+            var committed = ReadGridVector(IntPtr.Add(panel, PanelCommittedVecOffset));
+            var pending = ReadGridVector(IntPtr.Add(panel, PanelPendingVecOffset));
+            if (committed.Count == 0 && pending.Count == 0)
+                return; // no active line — nothing to log
+
+            uint lineId = Read<uint>(IntPtr.Add(panel, PanelLineIdOffset));
+
+            // Precomputed next-candidate table: node(x,y) -> its raw ≤5 candidates. Lets the offline
+            // solver reconstruct the exact candIdx (rank among a frontier's candidates), which the
+            // clicked-only pending set can't (an unclicked candidate still shifts every rank).
+            var candTable = ReadCandidateTable(panel,
+                committed.Count > 0 ? committed[committed.Count - 1] : (StdTuple2D<int>?)null);
+            List<int[]> CandsOf(StdTuple2D<int> g) =>
+                candTable.TryGetValue(g, out var cs)
+                    ? cs.Select(c => new[] { c.X, c.Y }).ToList()
+                    : new List<int[]>();
+
+            // grid → node address (from the already-built cache).
+            var gridToAddr = new Dictionary<StdTuple2D<int>, IntPtr>(nodeCache.Count);
+            foreach (var nd in nodeCache)
+                gridToAddr[nd.GridPosition] = nd.Address;
+
+            var entries = new List<object>();
+            void Collect(List<StdTuple2D<int>> grids, string vecName, int basePos)
+            {
+                for (int i = 0; i < grids.Count; i++)
+                {
+                    var g = grids[i];
+                    string text = null;
+                    if (gridToAddr.TryGetValue(g, out var addr) && addr != IntPtr.Zero)
+                    {
+                        var child = Read<IntPtr>(IntPtr.Add(addr, RitualModsChildOffset));
+                        if (child != IntPtr.Zero)
+                            text = ReadGameWString(IntPtr.Add(child, TextElementTextOffset));
+                    }
+                    entries.Add(new
+                    {
+                        vec = vecName,
+                        idx = i,
+                        posIdx = basePos + i,
+                        x = g.X,
+                        y = g.Y,
+                        text = string.IsNullOrWhiteSpace(text) ? null : text,
+                        cands = CandsOf(g),
+                    });
+                }
+            }
+
+            Collect(committed, "committed", 0);
+            Collect(pending, "pending", committed.Count);
+
+            // Only snapshots where at least one node has rolled text are useful ground truth.
+            if (!entries.Any(e => ((dynamic)e).text != null))
+                return;
+
+            // The frontier ritualLineToggleNode enumerates from = the LAST committed node; its raw
+            // candidate set is what the next clicked node is ranked within.
+            var frontierCands = committed.Count > 0 ? CandsOf(committed[committed.Count - 1])
+                                                    : new List<int[]>();
+
+            // "Select N maps" header — logged to verify it really decrements per committed pick
+            // (the prediction depth override assumes it does).
+            int? pickCounter = TryReadRitualPickCounter(out var pc) ? pc : null;
+
+            var snapshot = new
+            {
+                lineId,
+                committedCount = committed.Count,
+                pendingCount = pending.Count,
+                pickCounter,
+                frontierCands,
+                entries,
+            };
+
+            // Signature = lineId + every (posIdx,x,y,text): dedup identical states across frames.
+            var sig = new StringBuilder();
+            sig.Append(lineId).Append('|').Append(committed.Count).Append('|').Append(pickCounter ?? -1);
+            foreach (dynamic e in entries)
+                sig.Append(';').Append(e.posIdx).Append(',').Append(e.x).Append(',').Append(e.y)
+                   .Append('=').Append((string)e.text ?? "");
+            if (!ritualLogSeen.Add(sig.ToString()))
+                return;
+
+            try
+            {
+                var dir = Path.GetDirectoryName(RitualRollLogPathname);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+                if (!ritualLogHeaderDone && !File.Exists(RitualRollLogPathname))
+                    File.AppendAllText(RitualRollLogPathname,
+                        "// Ritual Rite-mod roll ground-truth. One JSON snapshot per line state.\n");
+                ritualLogHeaderDone = true;
+                File.AppendAllText(RitualRollLogPathname,
+                    JsonConvert.SerializeObject(snapshot) + "\n");
+            }
+            catch { /* logging must never break the overlay */ }
+        }
+
+        // RITUAL_PORT_INSERT
+    }
+}
