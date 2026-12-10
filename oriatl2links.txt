@@ -1,0 +1,8 @@
+https://github.com/Fennec-F0x/link/blob/main/ori_atl2/Atlas2Settings.cs
+https://github.com/Fennec-F0x/link/blob/main/ori_atl2/Atlas2_1.txt
+https://github.com/Fennec-F0x/link/blob/main/ori_atl2/Atlas2_2.txt
+https://github.com/Fennec-F0x/link/blob/main/ori_atl2/BiomeInfo.cs
+https://github.com/Fennec-F0x/link/blob/main/ori_atl2/ContentInfo.cs
+https://github.com/Fennec-F0x/link/blob/main/ori_atl2/GameStructures.cs
+https://github.com/Fennec-F0x/link/blob/main/ori_atl2/RitualFeatures_1.txt
+https://github.com/Fennec-F0x/link/blob/main/ori_atl2/RitualFeatures_2.txt
