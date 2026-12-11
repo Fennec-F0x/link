@@ -1,0 +1,17 @@
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/HighlightRenderer.cpp
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/HighlightRenderer.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/ItemRects.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/Settings.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/TabletBonusCatalog.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/TabletHelper.cpp
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/TabletHelperPlugin.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/TabletMatch.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/TabletRanges.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/TabletScanner.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/TabletTypes.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/TabletWorker.cpp
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/TabletWorker.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/TextUtil.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/lang_en.generated.h
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/ui/SettingsUi.cpp
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/lib/nlohmann/json.hpp
