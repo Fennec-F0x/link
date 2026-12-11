@@ -1,0 +1,355 @@
+
+void TabletHelperPlugin::DrawTypeEditor(TypeConfig& t) {
+    ImGui::PushID(t.key.c_str());
+    ImGui::PushID("editor");
+    const std::string title = I18n::TrF("editor_title", { { "type", I18n::Tr(TabletHelper::TypeNameKey(t.key)) } });
+    Ui::Heading(ICON_FA_FILTER, title.c_str());
+
+    const bool readMods = m_settings.readMods;
+    if (!readMods) WarningLine(I18n::Tr("editor_paused"));
+
+    const int selCount = static_cast<int>(t.selectedBonusIds.size());
+    const int reqCount = static_cast<int>(t.requiredBonusIds.size());
+    const int optCount = selCount - reqCount;
+
+    const char* minUsesLabel = I18n::Tr("editor_min_uses");
+    const char* requiredLabel = I18n::Tr("editor_required");
+    const char* optionalLabel = I18n::Tr("editor_optional");
+    const Ui::LabelColumn col({minUsesLabel, requiredLabel, optionalLabel});
+    ImGui::BeginDisabled(!readMods);
+    col.Row(minUsesLabel);
+    const std::string anyFormat = NumberFormat(I18n::Tr("editor_any"));
+    if (ImGui::SliderInt("###minUses", &t.minUsesLeft, 0, TabletHelperConfig::kMinUsesMax,
+                         t.minUsesLeft == 0 ? anyFormat.c_str() : "%d"))
+        MarkChanged();
+    Ui::Tip(I18n::Tr("editor_min_uses_tip"));
+
+    auto poolSlider = [&](const char* label, const char* id, int* stored, int pool, const char* tip) {
+        col.Row(label);
+        if (pool <= 0) {
+            // Nothing to count yet: an empty, dimmed slider (a 1..1 slider would
+            // draw its grab across the whole frame; 0..100 keeps it minimal).
+            ImGui::BeginDisabled();
+            int zero = 0;
+            ImGui::SliderInt(id, &zero, 0, 100, NumberFormat(I18n::Tr("editor_none_selected")).c_str());
+            ImGui::EndDisabled();
+            Ui::Tip(tip);
+            return;
+        }
+        const int cap = std::clamp(pool, 1, TabletHelperConfig::kMinMatchedMax);
+        int v = std::clamp(*stored, 1, cap);
+        const std::string fmt = NumberFormat(I18n::TrF("editor_pool_format", { { "value", kValue }, { "total", Num(pool) } }));
+        if (ImGui::SliderInt(id, &v, 1, cap, fmt.c_str())) {
+            *stored = v;
+            MarkChanged();
+        }
+        Ui::Tip(tip);
+    };
+    poolSlider(requiredLabel, "###minReq", &t.minRequiredBonuses, reqCount, I18n::Tr("editor_required_tip"));
+    poolSlider(optionalLabel, "###minOpt", &t.minMatchedBonuses, optCount, I18n::Tr("editor_optional_tip"));
+    ImGui::EndDisabled();
+
+    if (selCount == 0) Ui::Hint(I18n::Tr("editor_no_bonus"));
+    ImGui::Spacing();
+    DrawBonusTable(t);
+    ImGui::PopID();
+    ImGui::PopID();
+}
+
+bool TabletHelperPlugin::DrawValueField(const char* id, int* v, int lo, int hi) {
+    // A small integer field where clearing it means 0 ("no limit").
+    char buf[12];
+    if (*v == 0) buf[0] = '\0';
+    else std::snprintf(buf, sizeof(buf), "%d", *v);
+    ImGui::SetNextItemWidth(ImGui::CalcTextSize("-0000").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+    bool changed = false;
+    if (ImGui::InputTextWithHint(id, "-", buf, sizeof(buf),
+                                 ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_AutoSelectAll)) {
+        int nv = (buf[0] == '\0' || (buf[0] == '-' && buf[1] == '\0')) ? 0 : std::atoi(buf);
+        nv = std::clamp(nv, lo, hi);
+        if (nv != *v) {
+            *v = nv;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+// The type's bonuses in display order: by category, then by label in the program
+// language. Rebuilt when the language changes.
+const std::vector<const TabletHelper::Bonus*>& TabletHelperPlugin::OrderedBonuses(const std::string& typeKey) {
+    const uint64_t revision = I18n::Revision();
+    if (revision != m_bonusOrderRevision) {
+        m_bonusOrder.clear();
+        m_bonusOrderRevision = revision;
+    }
+    auto it = m_bonusOrder.find(typeKey);
+    if (it != m_bonusOrder.end()) return it->second;
+    std::vector<std::pair<std::string, const TabletHelper::Bonus*>> keyed;
+    for (const auto& b : TabletHelper::GetBonusesFor(typeKey)) keyed.emplace_back(FoldCase(I18n::Tr(b.LabelKey.c_str())), &b);
+    std::stable_sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) {
+        if (a.second->CategoryRank != b.second->CategoryRank) return a.second->CategoryRank < b.second->CategoryRank;
+        return a.first < b.first;
+    });
+    std::vector<const TabletHelper::Bonus*> ordered;
+    ordered.reserve(keyed.size());
+    for (const auto& k : keyed) ordered.push_back(k.second);
+    return m_bonusOrder.emplace(typeKey, std::move(ordered)).first->second;
+}
+
+void TabletHelperPlugin::DrawBonusTable(TypeConfig& t) {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const auto& bonuses = OrderedBonuses(t.key);
+    std::string& search = m_bonusSearch[t.key];
+    bool& onlySelected = m_onlySelected[t.key];
+
+    // Search row: field, "Selected only", "Clear"; the field gets its own line
+    // when the row is too narrow for a useful field beside the other two.
+    const float listW = ListWidth();
+    const std::string clearLabel = IconLabel(ICON_FA_ERASER, I18n::Tr("bonuses_clear"), "clear");
+    const char* onlyLabel = I18n::Tr("bonuses_selected_only");
+    const float clearW = Ui::ButtonWidth(clearLabel.c_str());
+    const float onlyW = ImGui::GetFrameHeight() + st.ItemInnerSpacing.x + ImGui::CalcTextSize(onlyLabel).x;
+    const float fieldW = listW - clearW - onlyW - st.ItemSpacing.x * 2.0f;
+    const bool stacked = fieldW < ImGui::GetFontSize() * 12.0f;
+    ImGui::SetNextItemWidth(stacked ? listW : fieldW);
+    Ui::InputString("###search", I18n::Tr("bonuses_search_hint"), search);
+    Ui::Tip(I18n::Tr("bonuses_search_tip"));
+    if (!stacked) ImGui::SameLine();
+    Ui::Check(onlyLabel, "onlySel", &onlySelected, I18n::Tr("bonuses_selected_only_tip"));
+    ImGui::SameLine();
+    ImGui::BeginDisabled(t.selectedBonusIds.empty() && t.valueFilters.empty());
+    if (Ui::SubtleButton(clearLabel.c_str())) {
+        t.selectedBonusIds.clear();
+        t.requiredBonusIds.clear();
+        t.valueFilters.clear();
+        MarkChanged();
+    }
+    Ui::Tip(I18n::Tr("bonuses_clear_tip"));
+    ImGui::EndDisabled();
+
+    const std::string needle = FoldCase(search);
+    const float rowH = ImGui::GetFrameHeight() + st.CellPadding.y * 2.0f;
+    const float tableH = rowH * 12.0f + ImGui::GetTextLineHeightWithSpacing();
+    const bool narrow = listW < ImGui::GetFontSize() * 30.0f;
+    const char* requiredHeader = narrow ? I18n::Tr("bonuses_col_required_short") : I18n::Tr("bonuses_col_required");
+    const float reqW = (std::max)(ImGui::CalcTextSize(requiredHeader).x, ImGui::GetFrameHeight());
+    const float valW = (std::max)((std::max)(ImGui::CalcTextSize(I18n::Tr("bonuses_col_min")).x,
+                                             ImGui::CalcTextSize(I18n::Tr("bonuses_col_max")).x),
+                                  ImGui::CalcTextSize("-0000").x + st.FramePadding.x * 2.0f);
+    const ImGuiTableFlags flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersOuter |
+                                  ImGuiTableFlags_PadOuterX | ImGuiTableFlags_SizingFixedFit;
+    if (!ImGui::BeginTable("##bonuses", 4, flags, ImVec2(listW, tableH))) return;
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn(I18n::TrId("bonuses_col_bonus"), ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn(I18n::TrId("bonuses_col_required"), ImGuiTableColumnFlags_WidthFixed, reqW);
+    ImGui::TableSetupColumn(I18n::TrId("bonuses_col_min"), ImGuiTableColumnFlags_WidthFixed, valW);
+    ImGui::TableSetupColumn(I18n::TrId("bonuses_col_max"), ImGuiTableColumnFlags_WidthFixed, valW);
+    // Header row by hand so each header explains its column.
+    static constexpr const char* kHeaderTips[4] = {
+        I18n::Key("bonuses_col_bonus_tip"), I18n::Key("bonuses_col_required_tip"), I18n::Key("bonuses_col_min_tip"),
+        I18n::Key("bonuses_col_max_tip")};
+    const std::string requiredShortHeader = std::string(requiredHeader) + "###bonuses_col_required";
+    ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+    for (int c = 0; c < 4; ++c) {
+        ImGui::TableSetColumnIndex(c);
+        // "Required" is the widest fixed header: abbreviated on narrow panes.
+        ImGui::TableHeader(c == 1 && narrow ? requiredShortHeader.c_str() : ImGui::TableGetColumnName(c));
+        Ui::Tip(I18n::Tr(kHeaderTips[c]));
+    }
+
+    const bool readMods = m_settings.readMods;
+    int lastCategory = -1;
+    int shown = 0;
+    for (const TabletHelper::Bonus* bp : bonuses) {
+        const TabletHelper::Bonus& b = *bp;
+        const bool sel = Contains(t.selectedBonusIds, b.Id);
+        if (onlySelected && !sel) continue;
+        const char* label = I18n::Tr(b.LabelKey.c_str());
+        if (!TabletHelper::BonusMatchesSearch(needle, label, TabletHelper::EnglishText(b.LabelKey.c_str()), b.Id))
+            continue;
+        if (b.CategoryRank != lastCategory) {
+            lastCategory = b.CategoryRank;
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::PushStyleColor(ImGuiCol_Text, Ui::Colors().Accent);
+            ImGui::TextUnformatted(I18n::Tr(b.CategoryKey));
+            ImGui::PopStyleColor();
+        }
+        ImGui::PushID(b.Id.c_str());
+        ImGui::TableNextRow();
+
+        ImGui::TableNextColumn();
+        bool on = sel;
+        // The name is shortened with "..." to the column (the tooltip has it whole).
+        const float nameW = ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - st.ItemInnerSpacing.x;
+        const std::string checkLabel = FitWithEllipsis(label, nameW) + "###on";
+        if (ImGui::Checkbox(checkLabel.c_str(), &on)) {
+            if (on) {
+                if (!Contains(t.selectedBonusIds, b.Id)) t.selectedBonusIds.push_back(b.Id);
+            } else {
+                RemoveFrom(t.selectedBonusIds, b.Id);
+                RemoveFrom(t.requiredBonusIds, b.Id);
+            }
+            MarkChanged();
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30.0f);
+            ImGui::TextUnformatted(label);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextUnformatted(I18n::TrF("bonuses_mod_id", { { "id", b.Id } }).c_str());
+            ImGui::PopStyleColor();
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+
+        ImGui::BeginDisabled(!on || !readMods);
+        ImGui::TableNextColumn();
+        bool req = Contains(t.requiredBonusIds, b.Id);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (reqW - ImGui::GetFrameHeight()) * 0.5f);
+        if (ImGui::Checkbox("##req", &req)) {
+            if (req) {
+                if (!Contains(t.requiredBonusIds, b.Id)) t.requiredBonusIds.push_back(b.Id);
+            } else {
+                RemoveFrom(t.requiredBonusIds, b.Id);
+            }
+            MarkChanged();
+        }
+        Ui::Tip(I18n::Tr("bonuses_required_tip"));
+
+        const TabletHelper::ModRange* rg = m_ranges.For(b.NormId);
+        if (!rg && !b.NormIdStripped.empty()) rg = m_ranges.For(b.NormIdStripped);
+        if (rg && rg->min != rg->max) {
+            auto& vr = t.valueFilters[b.Id];
+            const int lo = rg->min < 0 ? rg->min : 0;
+            const int hi = (std::max)(rg->max, 1) * 4;  // generous: a patch may raise the rolls
+            const bool pct = rg->unit == "percent";
+            const bool secs = rg->unit == "seconds";
+            auto withUnit = [&](int value) {
+                if (pct) return I18n::TrF("unit_percent", { { "value", Num(value) } });
+                if (secs) return I18n::TrF("unit_seconds", { { "value", Num(value) } });
+                return Num(value);
+            };
+            const std::string minText = withUnit(rg->min);
+            const std::string maxText = withUnit(rg->max);
+            ImGui::TableNextColumn();
+            if (DrawValueField("##min", &vr.min, lo, hi)) MarkChanged();
+            Ui::Tip(I18n::TrF("bonuses_min_tip", { { "min", minText }, { "max", maxText } }).c_str());
+            ImGui::TableNextColumn();
+            if (DrawValueField("##max", &vr.max, lo, hi)) MarkChanged();
+            Ui::Tip(I18n::TrF("bonuses_max_tip", { { "min", minText }, { "max", maxText } }).c_str());
+            if (vr.min == 0 && vr.max == 0) t.valueFilters.erase(b.Id);
+        } else {
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("-");
+            Ui::Tip(I18n::Tr("bonuses_fixed_tip"));
+            ImGui::TableNextColumn();
+            ImGui::TextDisabled("-");
+        }
+        ImGui::EndDisabled();
+        ImGui::PopID();
+        ++shown;
+    }
+    if (shown == 0) {
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextUnformatted(onlySelected ? I18n::Tr("bonuses_none_selected") : I18n::Tr("bonuses_no_match"));
+        ImGui::PopStyleColor();
+    }
+    ImGui::EndTable();
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics (collapsed)
+// ---------------------------------------------------------------------------
+void TabletHelperPlugin::DrawSectionDiagnostics() {
+    if (Ui::BeginDiagnostics(I18n::Tr("diag_tip"))) {
+        const auto st = m_worker ? m_worker->Stats() : TabletHelper::WorkerStats{};
+        const char* lastReadLabel = I18n::Tr("diag_last_read");
+        const char* modReadsLabel = I18n::Tr("diag_mod_reads");
+        const char* rememberedLabel = I18n::Tr("diag_remembered");
+        const char* rangesLabel = I18n::Tr("diag_mod_ranges");
+        const Ui::LabelColumn col({lastReadLabel, modReadsLabel, rememberedLabel, rangesLabel});
+        ImGui::PushTextWrapPos(0.0f);  // values wrap inside the card on narrow panes
+        col.RowNoWidth(lastReadLabel);
+        ImGui::TextUnformatted(I18n::TrF("diag_last_read_value", { { "ms", Num2(st.lastPassMs) },
+                                                                   { "peak", Num2(st.peakPassMs) },
+                                                                   { "reads", Num(static_cast<unsigned long long>(st.passes)) } })
+                                   .c_str());
+        col.RowNoWidth(modReadsLabel);
+        ImGui::TextUnformatted(I18n::TrF("diag_mod_reads_value",
+                                         { { "count", Num(static_cast<unsigned long long>(st.modReads)) },
+                                           { "failed", Num(static_cast<unsigned long long>(st.modReadFailures)) } })
+                                   .c_str());
+        col.RowNoWidth(rememberedLabel);
+        ImGui::TextUnformatted(Num(st.cachedTablets).c_str());
+        if (st.faults > 0) {
+            ImGui::SameLine(0.0f, ImGui::GetFontSize());
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextUnformatted(
+                I18n::TrF("diag_faults", { { "count", Num(static_cast<unsigned long long>(st.faults)) } }).c_str());
+            ImGui::PopStyleColor();
+        }
+        col.RowNoWidth(rangesLabel);
+        const std::string builtIn = Num(static_cast<unsigned long long>(m_ranges.BuiltInCount()));
+        if (m_ranges.OverrideCount() > 0)
+            ImGui::TextUnformatted(I18n::TrF("diag_ranges_overridden", { { "count", builtIn },
+                                                                         { "overridden", Num(m_ranges.OverrideCount()) } })
+                                       .c_str());
+        else
+            ImGui::TextUnformatted(I18n::TrF("diag_ranges_builtin", { { "count", builtIn } }).c_str());
+        ImGui::PopTextWrapPos();
+
+        ImGui::Spacing();
+        Ui::Hint(I18n::Tr("diag_dump_hint"));
+        const auto dir = DirectoryPath() / "config";
+        const auto path = dir / "tablet_debug_dump.txt";
+        if (Ui::SubtleButton(IconLabel(ICON_FA_BUG, I18n::Tr("diag_dump_write"), "dump").c_str())) {
+            const std::string dump = TabletHelper::TabletWorker::BuildModDump(ctx(), 60);
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            std::ofstream out(path, std::ios::binary | std::ios::app);
+            m_dumpPath = PathToUtf8(path);
+            if (out.is_open()) {
+                out << "\n===== DUMP #" << ++m_dumpCount << " =====\n" << dump;
+                m_dumpStatus = DumpStatus::Appended;
+            } else {
+                m_dumpStatus = DumpStatus::WriteFailed;
+            }
+        }
+        Ui::Tip(I18n::Tr("diag_dump_write_tip"));
+        ImGui::SameLine();
+        if (Ui::SubtleButton(IconLabel(ICON_FA_TRASH, I18n::Tr("diag_dump_clear"), "clearDump").c_str())) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            m_dumpCount = 0;
+            m_dumpPath = PathToUtf8(path);
+            m_dumpStatus = DumpStatus::Removed;
+        }
+        if (m_dumpStatus != DumpStatus::None) {
+            std::string status;
+            switch (m_dumpStatus) {
+            case DumpStatus::Appended:
+                status = I18n::TrF("diag_dump_appended", { { "number", Num(m_dumpCount) }, { "path", m_dumpPath } });
+                break;
+            case DumpStatus::WriteFailed:
+                status = I18n::TrF("diag_dump_failed", { { "path", m_dumpPath } });
+                break;
+            case DumpStatus::Removed:
+                status = I18n::TrF("diag_dump_removed", { { "path", m_dumpPath } });
+                break;
+            case DumpStatus::None:
+                break;
+            }
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextUnformatted(status.c_str());
+            ImGui::PopStyleColor();
+            ImGui::PopTextWrapPos();
+        }
+        Ui::EndDiagnostics();
+    }
+    ImGui::Spacing();
+}
