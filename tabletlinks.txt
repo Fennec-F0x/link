@@ -15,3 +15,6 @@ https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletH
 https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/lang_en.generated.h
 https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/ui/SettingsUi.cpp
 https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/lib/nlohmann/json.hpp
+
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/ui/SettingsUi1.txt
+https://github.com/Fennec-F0x/link/blob/main/TabletHelper-master/Plugins/TabletHelper/src/ui/SettingsUi2.txt

@@ -111,16 +111,8 @@ class PickupHelperPlugin : public PluginSDK::Plugin {
             for (uintptr_t ch : ctx()->Ui.GetChildren(cur)) stack.push_back(ch);
         }
         if (visible.empty()) return best;
-        std::vector<PsdkScreenRectAbi> rects(visible.size());
-        const HostAbi* raw = ctx()->Raw();
-        if (raw && raw->size_bytes >= offsetof(HostAbi, compute_screen_rects) + sizeof(raw->compute_screen_rects) && raw->compute_screen_rects) {
-            raw->compute_screen_rects(visible.data(), static_cast<int32_t>(visible.size()), rects.data());
-        }
-        else {
-            for (size_t i = 0; i < visible.size(); ++i)
-                rects[i].ok = ctx()->Ui.ComputeScreenRect(visible[i], rects[i].x, rects[i].y, rects[i].w, rects[i].h) ? 1 : 0;
-        }
-        for (size_t i = 0; i < visible.size(); ++i) {
+        auto rects = ctx()->Ui.ComputeScreenRects(visible);
+        for (size_t i = 0; i < visible.size() && i < rects.size(); ++i) {
             const auto& r = rects[i];
             if (!r.ok || mx < r.x || mx > r.x + r.w || my < r.y || my > r.y + r.h || r.w <= 10.f || r.h <= 10.f || r.w >= 800.f || r.h >= 120.f) continue;
             std::string txt = ctx()->Ui.GetText(visible[i]);
@@ -131,31 +123,31 @@ class PickupHelperPlugin : public PluginSDK::Plugin {
 
 
 
-        std::vector<uintptr_t> stack = { m_cachedLabelsRoot ? m_cachedLabelsRoot : root };
-        int visited = 0;
-        while (!stack.empty() && visited < 2500) {
-            uintptr_t cur = stack.back();
-            stack.pop_back();
-            visited++;
-            if (!ctx()->Ui.IsVisible(cur)) continue;
-
-            float x = 0.f, y = 0.f, w = 0.f, h = 0.f;
-            if (ctx()->Ui.ComputeScreenRect(cur, x, y, w, h) &&
-                mx >= x && mx <= x + w && my >= y && my <= y + h && w > 10.f && h > 10.f && w < 800.f && h < 120.f) {
-                std::string txt = ctx()->Ui.GetText(cur);
-                if (!txt.empty()) best = { true, txt, "", x, y, w, h };
-            }
-            for (uintptr_t ch : ctx()->Ui.GetChildren(cur)) stack.push_back(ch);
-        }
-        return best;
-    }
-
-
-
 
     bool TryReadHoveredItem(const PluginSDK::Snapshot& snap, HoveredItem& out) {
         out = {};
         bool hasGroundItems = false;
+        for (const auto& e : snap.Entities) {
+            if (e.EntityType == PluginSDK::EntityType::Item) { hasGroundItems = true; break; }
+        }
+        if (!hasGroundItems) return false;
+
+        POINT pt{};
+        HWND hwnd = ctx()->Game.GetGameWindow();
+        if (!hwnd || !GetCursorPos(&pt) || !ScreenToClient(hwnd, &pt)) return false;
+
+        auto hit = FindUiLabelUnderCursor(static_cast<float>(pt.x), static_cast<float>(pt.y));
+        if (!hit.Found) return false;
+
+        if (m_settings.ShowDebugWindow) {
+            ImGui::GetBackgroundDrawList()->AddRect(
+                ImVec2(hit.X, hit.Y), ImVec2(hit.X + hit.W, hit.Y + hit.H), IM_COL32(0, 255, 0, 220), 0.f, 0, 2.f);
+        }
+
+        std::string cleanName = hit.Text;
+        auto xPos = cleanName.find("x ");
+        if (xPos != std::string::npos && xPos > 0 && xPos <= 4) cleanName = cleanName.substr(xPos + 2);
+
         float bestDist = 1e9f;
         for (const auto& e : snap.Entities) {
             if (e.EntityType != PluginSDK::EntityType::Item) continue;
@@ -183,53 +175,6 @@ class PickupHelperPlugin : public PluginSDK::Plugin {
         return out.Valid;
     }
 
-        if (!hasGroundItems) return false;
-        POINT pt{};
-        HWND hwnd = ctx()->Game.GetGameWindow();
-        if (!hwnd || !GetCursorPos(&pt) || !ScreenToClient(hwnd, &pt)) return false;
-
-        auto hit = FindUiLabelUnderCursor(static_cast<float>(pt.x), static_cast<float>(pt.y));
-        if (!hit.Found) return false;
-
-        if (m_settings.ShowDebugWindow) {
-            ImGui::GetBackgroundDrawList()->AddRect(
-                ImVec2(hit.X, hit.Y), ImVec2(hit.X + hit.W, hit.Y + hit.H), IM_COL32(0, 255, 0, 220), 0.f, 0, 2.f);
-        }
-
-        std::string cleanName = hit.Text;
-        auto xPos = cleanName.find("x ");
-        if (xPos != std::string::npos && xPos > 0 && xPos <= 4) {
-            cleanName = cleanName.substr(xPos + 2);
-        }
-        float bestDist = 1e9f;
-        for (const auto& e : snap.Entities) {
-            if (e.EntityType != PluginSDK::EntityType::Item) continue;
-            std::string baseName = ctx()->Inventory.ReadItemBaseTypeName(e.Address);
-            std::string uniqName = ctx()->Inventory.ReadItemUniqueName(e.Address);
-            if (baseName != cleanName && uniqName != cleanName &&
-                cleanName.find(baseName) == std::string::npos) continue;
-
-            float dist = std::hypot(
-                static_cast<float>(e.GridPositionX - snap.Player.GridPositionX),
-                static_cast<float>(e.GridPositionY - snap.Player.GridPositionY));
-            if (dist >= bestDist) continue;
-
-            bestDist = dist;
-            out.Valid = true;
-            out.Key = e.Id ? e.Id : e.Address;
-            out.Path = ctx()->Inventory.ReadItemPath(e.Address);
-            out.Category = ItemClassifier::CategoryOf(out.Path);
-            out.DisplayName = !uniqName.empty() ? uniqName : baseName;
-            out.InternalName = out.DisplayName;
-            out.Rarity = ctx()->Inventory.ReadItemRarity(e.Address);
-            out.Distance = static_cast<int>(dist);
-        }
-        return out.Valid;
-    }
-
-
-
-
 
     bool ShouldScanNow(bool addKeyDown) const {
         // Проверка окна, клавиш Alt, меню и открытого инвентаря / тайника
@@ -252,8 +197,6 @@ class PickupHelperPlugin : public PluginSDK::Plugin {
         return ShouldPickup(item);
     }
 
-
-
     void DrawDebugWindow(bool haveItem, const HoveredItem& info) {
         PluginSDK::InfoWindowOptions opt;
         opt.id = "debug";
@@ -262,14 +205,19 @@ class PickupHelperPlugin : public PluginSDK::Plugin {
         opt.defaultSize = ImVec2(380.f, 220.f);
         PluginSDK::InfoWindow win(ctx()->Overlay, opt, &m_settings.ShowDebugWindow);
         if (!win) return;
-        void DrawDebugWindow(bool haveItem, const HoveredItem & info) {
-            PluginSDK::InfoWindowOptions opt;
-            opt.id = "debug";
-            opt.title = "PickupHelper Debug";
-            opt.defaultPos = ImVec2(60.f, 200.f);
-            opt.defaultSize = ImVec2(380.f, 220.f);
-            PluginSDK::InfoWindow win(ctx()->Overlay, opt, &m_settings.ShowDebugWindow);
-            if (!win) return;
+        if (!haveItem) {
+            ImGui::TextUnformatted("No ground item under cursor.");
+        }
+        else {
+            ImGui::Text("Display: %s", info.DisplayName.c_str());
+            ImGui::Text("Path: %s", info.Path.c_str());
+            ImGui::Text("Category: %s", info.Category.c_str());
+            ImGui::Text("Rarity: %d | Dist: %d", info.Rarity, info.Distance);
+            std::string reason;
+            bool match = ShouldPickup(info, &reason);
+            ImGui::Text("Match: %s (%s)", match ? "YES" : "NO", reason.c_str());
+        }
+    }
 
 
 
