@@ -1,0 +1,15 @@
+https://github.com/Fennec-F0x/link/blob/main/runestone/fixer_ninjapricer/NinjaPricer1.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/fixer_ninjapricer/NinjaPricer2.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/fixer_ninjapricer/NinjaPricer3.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/fixer_ninjapricer/NinjaPricer4.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/fixer_ninjapricer/NinjaPricer5.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/fixer_ninjapricer/RuneshapeLabel.h
+
+https://github.com/Fennec-F0x/link/blob/main/runestone/GHradar%2BLootValue/LootValueCore1.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/GHradar%2BLootValue/LootValueCore2.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/GHradar%2BLootValue/PoeNinjaPriceFetcher1.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/GHradar%2BLootValue/PoeNinjaPriceFetcher2.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/GHradar%2BLootValue/Radar1.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/GHradar%2BLootValue/Radar2.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/GHradar%2BLootValue/Radar3.txt
+https://github.com/Fennec-F0x/link/blob/main/runestone/GHradar%2BLootValue/Radar4.txt
