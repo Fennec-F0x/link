@@ -1,0 +1,853 @@
+
+    // Drawn every frame for every item of the grid: no game read in a steady frame. The name
+    // comes from the host's snapshot, the price and the rarity from the item memo; an item the
+    // memo does not hold yet (a new item, or after a price flush) is priced within the frame's
+    // budget, and the rest wait for the next frames.
+    void DrawInventoryGrid(const PluginSDK::Inventory& inv) {
+        ImDrawList* dl = OverlayDrawList();
+        float baseFontSize = ImGui::GetFontSize() * m_TextScale;
+        ++m_Frame.drawnGrids;
+        m_Frame.drawnItems += static_cast<int>(inv.Items.size());
+
+        for (const auto& item : inv.Items) {
+            const std::string& displayName = GetItemLookupName(item);
+            if (displayName.empty()) continue;
+
+            // By the item's identity on a 371+ host (works in every game language).
+            const ItemMemo* memo = DrawnItemPrice(item, displayName);
+            if (!memo) continue;   // priced on a later frame (TakeResolveBudget)
+            const ItemQuote& quote = memo->quote;
+            const PluginSDK::PriceResult& price = quote.price;
+            if (price.found) ++m_PerfLookupExact; else ++m_PerfLookupMiss;
+            if (!price.found) continue;
+
+            // Unique-category guard (see ResolveGroundItem): the rarity is read once, when
+            // the item is priced, and kept with its price.
+            if (IsUniqueCategory(price.category) && item.Address && memo->rarity != 3)
+                continue;
+
+            int multiplier = (item.StackCount > 1) ? item.StackCount : 1;
+            float displayValue = GetDisplayValue(price, m_DisplayCurrency) * multiplier;
+            if (!ShouldShowPrice(quote.IdentityName(displayName), displayValue)) continue;
+
+            // Special stash tabs (currency/fragments/expedition/...) arrange their
+            // cells freely, not on a uniform grid — the host resolves each item's
+            // real screen rect from its per-slot UI element. Use it when present;
+            // otherwise fall back to grid math (regular tabs / player inventory).
+            float cellX, cellY, cellW, cellH;
+            if (item.ScreenValid) {
+                cellX = item.ScreenX;
+                cellY = item.ScreenY;
+                cellW = item.ScreenW;
+                cellH = item.ScreenH;
+            } else {
+                cellX = inv.Grid.GridScreenX + item.SlotX * inv.Grid.CellSize;
+                cellY = inv.Grid.GridScreenY + item.SlotY * inv.Grid.CellSize;
+                cellW = item.Width * inv.Grid.CellSize;
+                cellH = item.Height * inv.Grid.CellSize;
+            }
+
+            float fontSize = ComputeAdaptiveFontSize(baseFontSize, cellW, cellH);
+
+            PriceTag tag = MeasurePriceTag(displayValue, fontSize,
+                m_ShowItemIcons ? price.iconPath : std::string(), cellW - 4.0f);
+
+            float labelX, labelY;
+            CalcUiPricePos(cellX, cellY, cellW, cellH, tag.totalW, tag.totalH, 2.0f, labelX, labelY);
+
+            DrawPriceTag(dl, fontSize, labelX, labelY, tag, price.chaos * multiplier);
+        }
+    }
+
+    void DrawInventoryOverlays() {
+        // Iterates the cached inventory vector (refreshed by DrawUI once per
+        // Scan tick) rather than calling GetAll() per frame.
+        for (const auto& inv : m_CachedInventories) {
+            if (IsDrawnInventory(inv)) DrawInventoryGrid(inv);
+        }
+    }
+
+    // ========================================================================
+    // Drawing Helpers
+    // ========================================================================
+
+    // ---- Currency icon textures (image price-display style) ----------------
+
+    struct CurrencyTex {
+        ImTextureID id = ImTextureID{};
+        ID3D11ShaderResourceView* srv = nullptr;
+        int w = 0;
+        int h = 0;
+        bool valid = false;
+    };
+
+    // A measured, ready-to-draw price label. In text style it is plain text; in
+    // image style it is value-text + currency icon. totalW/totalH bound the whole
+    // block so callers anchor it exactly like the old text label.
+    struct PriceTag {
+        std::string text;
+        float textW = 0.0f, textH = 0.0f;
+        const CurrencyTex* tex = nullptr;   // null => render text only
+        float iconW = 0.0f, iconH = 0.0f, gap = 0.0f;
+        float totalW = 0.0f, totalH = 0.0f;
+        const CurrencyTex* itemTex = nullptr;   // item icon (left of everything); null => none
+        float itemIconW = 0.0f, itemIconH = 0.0f, itemGap = 0.0f;
+    };
+
+    static constexpr float kIconHeightMul = 1.4f;   // icon height vs text line height
+
+    void LoadCurrencyTexture(int idx) {
+        if (idx < 0 || idx > 2) return;
+        auto* device = static_cast<ID3D11Device*>(ctx()->D3DDevice);
+        if (!device) return;
+
+        // Index matches DisplayCurrency: Divine=0, Exalted=1, Chaos=2. The host names its
+        // icons by display name since desktop 356; an older host's code-named file is the
+        // fallback (an install keeps both after an update).
+        static const wchar_t* kFiles[3]    = { L"Divine Orb.png", L"Exalted Orb.png", L"Chaos Orb.png" };
+        static const wchar_t* kOldFiles[3] = { L"divine.png", L"exalted.png", L"chaos.png" };
+
+        // Resources sit next to the host executable. Absolute + wide path so a
+        // non-ASCII install directory (Russian/Chinese/...) still resolves.
+        wchar_t exePath[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;
+        const std::filesystem::path folder = std::filesystem::path(exePath).parent_path()
+            / L"Resources" / L"currency" / L"poe2";
+
+        std::ifstream f(folder / kFiles[idx], std::ios::binary);
+        if (!f.is_open()) f.open(folder / kOldFiles[idx], std::ios::binary);
+        if (!f.is_open()) return;
+        std::vector<unsigned char> bytes(
+            (std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (bytes.empty()) return;
+
+        int w = 0, h = 0;
+        unsigned char* data = stbi_load_from_memory(
+            bytes.data(), static_cast<int>(bytes.size()), &w, &h, nullptr, 4);
+        if (!data) return;
+
+        D3D11_TEXTURE2D_DESC desc = {};
+        desc.Width = static_cast<UINT>(w);
+        desc.Height = static_cast<UINT>(h);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA init = {};
+        init.pSysMem = data;
+        init.SysMemPitch = static_cast<UINT>(w * 4);
+
+        ID3D11Texture2D* tex = nullptr;
+        HRESULT hr = device->CreateTexture2D(&desc, &init, &tex);
+        stbi_image_free(data);
+        if (FAILED(hr) || !tex) return;
+
+        ID3D11ShaderResourceView* srv = nullptr;
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+        srvDesc.Format = desc.Format;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MipLevels = 1;
+        hr = device->CreateShaderResourceView(tex, &srvDesc, &srv);
+        tex->Release();
+        if (FAILED(hr) || !srv) return;
+
+        m_CurrencyTex[idx].srv   = srv;
+        m_CurrencyTex[idx].id    = reinterpret_cast<ImTextureID>(srv);
+        m_CurrencyTex[idx].w     = w;
+        m_CurrencyTex[idx].h     = h;
+        m_CurrencyTex[idx].valid = true;
+    }
+
+    const CurrencyTex* GetCurrencyTexture(DisplayCurrency c) {
+        int idx = static_cast<int>(c);   // Divine=0, Exalted=1, Chaos=2
+        if (idx < 0 || idx > 2) return nullptr;
+        if (!m_CurrencyTexTried[idx]) {
+            m_CurrencyTexTried[idx] = true;   // try once; don't retry every frame
+            LoadCurrencyTexture(idx);
+        }
+        return m_CurrencyTex[idx].valid ? &m_CurrencyTex[idx] : nullptr;
+    }
+
+    void ReleaseCurrencyTextures() {
+        for (int i = 0; i < 3; i++) {
+            if (m_CurrencyTex[i].srv) m_CurrencyTex[i].srv->Release();
+            m_CurrencyTex[i] = CurrencyTex{};
+            m_CurrencyTexTried[i] = false;
+        }
+        for (auto& kv : m_ItemTex) if (kv.second.srv) kv.second.srv->Release();
+        m_ItemTex.clear();
+    }
+
+    // Path-keyed cache of item icons loaded from PriceIconCache PNGs.
+    std::unordered_map<std::string, CurrencyTex> m_ItemTex;   // key = absolute UTF-8 path
+
+    // A new icon is read from disk, decoded and uploaded on the render thread: at most
+    // kTextureLoadsPerFrame a frame (a tab full of new items no longer loads them all in one
+    // frame); an icon over the cap is drawn without until a later frame loads it.
+    const CurrencyTex* GetItemTexture(const std::string& path) {
+        if (path.empty()) return nullptr;
+        auto it = m_ItemTex.find(path);
+        if (it != m_ItemTex.end()) return it->second.valid ? &it->second : nullptr;
+        if (m_Frame.textureLoads >= kTextureLoadsPerFrame) return nullptr;
+        ++m_Frame.textureLoads;
+        CurrencyTex t{};   // default-invalid; inserted even on failure so we don't retry every frame
+        auto* device = static_cast<ID3D11Device*>(ctx()->D3DDevice);
+        if (device) {
+            // UTF-8 path -> wide for Unicode-safe open (install dir may be non-ASCII).
+            int wn = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+            std::wstring wp(wn > 0 ? wn - 1 : 0, L'\0');
+            if (wn > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wp.data(), wn);
+            std::ifstream f(wp, std::ios::binary);
+            if (f.is_open()) {
+                std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                int w = 0, h = 0;
+                unsigned char* data = bytes.empty() ? nullptr
+                    : stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, nullptr, 4);
+                if (data) {
+                    D3D11_TEXTURE2D_DESC desc = {};
+                    desc.Width=(UINT)w; desc.Height=(UINT)h; desc.MipLevels=1; desc.ArraySize=1;
+                    desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count=1;
+                    desc.Usage=D3D11_USAGE_DEFAULT; desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+                    D3D11_SUBRESOURCE_DATA init = {}; init.pSysMem=data; init.SysMemPitch=(UINT)(w*4);
+                    ID3D11Texture2D* tex=nullptr;
+                    if (SUCCEEDED(device->CreateTexture2D(&desc,&init,&tex)) && tex) {
+                        ID3D11ShaderResourceView* srv=nullptr;
+                        D3D11_SHADER_RESOURCE_VIEW_DESC sd={}; sd.Format=desc.Format;
+                        sd.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels=1;
+                        if (SUCCEEDED(device->CreateShaderResourceView(tex,&sd,&srv)) && srv) {
+                            t.srv=srv; t.id=reinterpret_cast<ImTextureID>(srv); t.w=w; t.h=h; t.valid=true;
+                        }
+                        tex->Release();
+                    }
+                    stbi_image_free(data);
+                }
+            }
+        }
+        auto& slot = m_ItemTex.emplace(path, t).first->second;
+        return slot.valid ? &slot : nullptr;
+    }
+
+    // ---- Price label measure + draw ----------------------------------------
+
+    // Measure a price label at the given font size, honoring the display style.
+    // Falls back to text when the icon texture is unavailable (missing PNG / no device).
+    // iconPath: optional item icon to prepend at the far left (clamped by maxWidth).
+    // maxWidth: when > 0, the item icon is dropped if adding it would exceed this width.
+    PriceTag MeasurePriceTag(float displayValue, float fontSize,
+                             const std::string& iconPath = "", float maxWidth = 0.0f) {
+        PriceTag tag;
+        float ref = ImGui::GetFontSize();
+        float scale = (ref > 0.0f) ? (fontSize / ref) : 1.0f;
+
+        const CurrencyTex* tex = (m_PriceDisplayStyle == PriceDisplayStyle::Image)
+            ? GetCurrencyTexture(m_DisplayCurrency) : nullptr;
+
+        if (tex) {
+            tag.text = FormatPriceNumberLocal(displayValue);
+            ImVec2 ts = ImGui::CalcTextSize(tag.text.c_str());
+            tag.textW = ts.x * scale;
+            tag.textH = ts.y * scale;
+            tag.tex   = tex;
+            tag.iconH = tag.textH * kIconHeightMul;
+            float aspect = (tex->h > 0) ? (static_cast<float>(tex->w) / tex->h) : 1.0f;
+            tag.iconW = tag.iconH * aspect;
+            tag.gap   = fontSize * 0.15f;
+            tag.totalW = tag.textW + tag.gap + tag.iconW;
+            tag.totalH = tag.iconH;   // icon is the taller element
+        } else {
+            tag.text = FormatPriceLocal(displayValue, m_DisplayCurrency);
+            ImVec2 ts = ImGui::CalcTextSize(tag.text.c_str());
+            tag.textW = ts.x * scale;
+            tag.textH = ts.y * scale;
+            tag.totalW = tag.textW;
+            tag.totalH = tag.textH;
+        }
+
+        // Prepend the item icon if available and it fits (maxWidth<=0 => no cap).
+        if (!iconPath.empty()) {
+            const CurrencyTex* itex = GetItemTexture(iconPath);
+            if (itex) {
+                float ih = tag.totalH;                         // match the block height
+                float aspect = (itex->h > 0) ? ((float)itex->w / itex->h) : 1.0f;
+                float iw = ih * aspect;
+                float ig = fontSize * 0.15f;
+                float candidate = iw + ig + tag.totalW;
+                if (maxWidth <= 0.0f || candidate <= maxWidth) {
+                    tag.itemTex = itex; tag.itemIconW = iw; tag.itemIconH = ih; tag.itemGap = ig;
+                    tag.totalW = candidate;
+                }
+            }
+        }
+
+        return tag;
+    }
+
+    // Draw a measured price label with its top-left at (x, y).
+    void DrawPriceTag(ImDrawList* dl, float fontSize, float x, float y,
+        const PriceTag& tag, float chaosValue)
+    {
+        float pad = 2.0f;
+        dl->AddRectFilled(ImVec2(x - pad, y - pad),
+            ImVec2(x + tag.totalW + pad, y + tag.totalH + pad),
+            IM_COL32(0, 0, 0, 200), 2.0f);
+
+        float cursorX = x;
+        if (tag.itemTex) {
+            float iy = y + (tag.totalH - tag.itemIconH) * 0.5f;
+            dl->AddImage(tag.itemTex->id, ImVec2(cursorX, iy),
+                ImVec2(cursorX + tag.itemIconW, iy + tag.itemIconH));
+            cursorX += tag.itemIconW + tag.itemGap;
+        }
+
+        ImU32 col = GetPriceColorLocal(chaosValue, m_CachedDivineInChaos);
+        if (tag.tex) {
+            float textY = y + (tag.totalH - tag.textH) * 0.5f;
+            dl->AddText(ImGui::GetFont(), fontSize, ImVec2(cursorX, textY), col, tag.text.c_str());
+            float iconX = cursorX + tag.textW + tag.gap;
+            float iconY = y + (tag.totalH - tag.iconH) * 0.5f;
+            dl->AddImage(tag.tex->id, ImVec2(iconX, iconY),
+                ImVec2(iconX + tag.iconW, iconY + tag.iconH));
+        } else {
+            float textY = tag.itemTex ? (y + (tag.totalH - tag.textH) * 0.5f) : y;
+            dl->AddText(ImGui::GetFont(), fontSize, ImVec2(cursorX, textY), col, tag.text.c_str());
+        }
+    }
+
+    float ComputeAdaptiveFontSize(float baseFontSize, float cellW, float cellH) {
+        float minDim = (cellW < cellH) ? cellW : cellH;
+        float maxTextH = minDim * 0.35f;
+        if (baseFontSize > maxTextH && maxTextH > 6.0f)
+            return maxTextH;
+        return baseFontSize;
+    }
+
+    void CalcUiPricePos(float cellX, float cellY, float cellW, float cellH,
+        float textW, float textH, float pad, float& outX, float& outY)
+    {
+        switch (m_UiPricePosition) {
+        case UiPricePosition::TopLeft:
+            outX = cellX + pad;
+            outY = cellY + pad;
+            break;
+        case UiPricePosition::TopRight:
+            outX = cellX + cellW - textW - pad;
+            outY = cellY + pad;
+            break;
+        case UiPricePosition::BottomLeft:
+            outX = cellX + pad;
+            outY = cellY + cellH - textH - pad;
+            break;
+        case UiPricePosition::BottomRight:
+        default:
+            outX = cellX + cellW - textW - pad;
+            outY = cellY + cellH - textH - pad;
+            break;
+        }
+    }
+
+    void CalcGroundPricePos(float labelX, float labelY, float labelW, float labelH,
+        float textW, float textH, float fontSize, float& outX, float& outY)
+    {
+        float cx = labelX + labelW * 0.5f;
+        switch (m_GroundPricePosition) {
+        case GroundPricePosition::Top:
+        default:
+            outX = cx - textW * 0.5f;
+            outY = labelY - fontSize - 4.0f;
+            break;
+        case GroundPricePosition::Bottom:
+            outX = cx - textW * 0.5f;
+            outY = labelY + labelH + 4.0f;
+            break;
+        case GroundPricePosition::Left:
+            outX = labelX - textW - 6.0f;
+            outY = labelY + (labelH - textH) * 0.5f;
+            break;
+        case GroundPricePosition::Right:
+            outX = labelX + labelW + 6.0f;
+            outY = labelY + (labelH - textH) * 0.5f;
+            break;
+        }
+    }
+
+    // ========================================================================
+    // Game Window Focus Check
+    // ========================================================================
+
+    bool IsGameWindowFocused() {
+        HWND fg = GetForegroundWindow();
+        if (!fg) return false;
+        // Match by window class — the game's title bar is localized (e.g. the
+        // Chinese client shows "流放之路：降临"), so title matching fails there.
+        wchar_t cls[256] = {};
+        GetClassNameW(fg, cls, 256);
+        if (wcscmp(cls, L"POEWindowClass") == 0 || wcscmp(cls, L"POE2WindowClass") == 0)
+            return true;
+        // Our own overlay window: its class AND title are RANDOMIZED per launch
+        // (anti-detection — see main.cpp CreateWindowW with GenerateRandomString),
+        // so title/class matching can't identify it. Match by PROCESS instead —
+        // the overlay HWND belongs to this (the host) process. Without this,
+        // clicking the interactive Runeshape overlay focuses it, the game loses
+        // focus, and this hide-when-unfocused gate hid the whole overlay.
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fg, &fgPid);
+        return fgPid == GetCurrentProcessId();
+    }
+
+    // ========================================================================
+    // Item-name helpers
+    // ========================================================================
+
+    // The name an inventory item is priced and memoised under. The host's snapshot carries
+    // both names (desktop 347+; its worker read them with the item): the Words name (a unique's
+    // name, and also an identified rare's random two-word name: never a sign of a unique) and
+    // the base type. The game is read only for an item the snapshot has no name for, once per
+    // inventory read (m_LiveNames). Before 1.1.1 every
+    // non-unique item read its unique name from the game on every frame (about 20-26 reads
+    // each: 14,600 a frame for a quad stash tab and the backpack).
+    const std::string& GetItemLookupName(const PluginSDK::InventoryItem& item) {
+        if (!item.UniqueName.empty())
+            return item.UniqueName;
+        if (!item.BaseTypeName.empty())
+            return item.BaseTypeName;
+        static const std::string kNoName;
+        if (!item.Address) return kNoName;
+        auto it = m_LiveNames.find(item.Address);
+        if (it != m_LiveNames.end()) return it->second;
+        ++m_Frame.nameReads;
+        std::string name = ctx()->Inventory.ReadItemUniqueName(item.Address);
+        if (name.empty()) {
+            ++m_Frame.nameReads;
+            name = ctx()->Inventory.ReadItemBaseTypeName(item.Address);
+        }
+        return m_LiveNames.emplace(item.Address, std::move(name)).first->second;
+    }
+
+    // Lookup name for a WorldItem entity on the ground. UniqueName preferred,
+    // BaseTypeName as fallback. Both calls auto-resolve WorldItem containers
+    // (see PluginSDK.h:1493-1511). Only non-empty results are cached; the ground
+    // scan tries a nameless entity again after a pause (GroundNameRetryDelay).
+    std::string GroundLookupName(uint32_t entityId, uintptr_t address) {
+        auto it = m_NameCache.find(entityId);
+        if (it != m_NameCache.end()) return it->second;
+
+        ++m_Frame.nameReads;
+        std::string name = ctx()->Inventory.ReadItemUniqueName(address);
+        if (name.empty()) {
+            ++m_Frame.nameReads;
+            name = ctx()->Inventory.ReadItemBaseTypeName(address);
+        }
+        if (!name.empty())
+            m_NameCache[entityId] = name;
+        return name;
+    }
+    std::string GetGroundLookupName(const PluginSDK::Entity& entity) {
+        return GroundLookupName(entity.Id, entity.Address);
+    }
+
+    // ========================================================================
+    // Perf diagnostics helpers
+    // ========================================================================
+
+    // High-resolution wall clock in milliseconds (QPC). Frequency is constant for
+    // the process lifetime, so it is queried once and cached.
+    static double PerfNowMs() {
+        static const LARGE_INTEGER freq = [] {
+            LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f;
+        }();
+        LARGE_INTEGER c; QueryPerformanceCounter(&c);
+        return static_cast<double>(c.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+    }
+
+    // Memoized price lookup (positive AND negative). The host LookupPrice
+    // degrades to an O(DB-size) whole-word scan on every exact miss (most
+    // gear/rares), and the overlays call it per item EVERY frame — so the miss
+    // is exactly the path that must be cached. Keyed by the game's display name,
+    // which maps deterministically to a price until the DB refreshes. Render
+    // thread only (all callers run inside DrawUI), so no locking is needed.
+    PluginSDK::PriceResult CachedLookupPrice(const std::string& name) {
+        auto it = m_PriceCache.find(name);
+        if (it != m_PriceCache.end()) {
+            CachedPrice& cached = it->second;
+            if (IconDue(cached.price, cached.iconRetryAt) && TakeIconRetry())
+                RetryIcon(cached.price, name, cached.iconRetryAt);
+            return cached.price;
+        }
+        PluginSDK::PriceResult r = ctx()->Prices.LookupPrice(name);
+        m_PriceCache.emplace(name, CachedPrice{ r, m_FrameNow + kIconRetryInterval });
+        return r;
+    }
+
+    // A price found before its item icon was on disk has no icon: the host's icon worker was
+    // still downloading it (a first start, a new league, new price rows). A finished download
+    // moves no price revision, and since 1.1.1 a host with a revision has no periodic flush, so
+    // such a price (in the item memo, a ground resolve, the name cache) asks the host for its
+    // icon again, by the name it was priced by (a price-database lookup, no game read), every
+    // kIconRetryInterval and at most kIconRetriesPerFrame / kIconRetryBudgetMs a frame (a name
+    // the host matches by its words is a scan of the whole database); a retry over the budget
+    // waits for a later frame. Before 1.1.1 the 30 s flush brought the icon.
+    bool IconDue(const PluginSDK::PriceResult& price, std::chrono::steady_clock::time_point retryAt) const {
+        return price.found && price.iconPath.empty() && m_FrameNow >= retryAt;
+    }
+    bool TakeIconRetry() {
+        if (m_Frame.iconRetries >= kIconRetriesPerFrame) return false;
+        if (m_Frame.iconRetries > 0 && m_Frame.iconRetryMs >= kIconRetryBudgetMs) return false;
+        ++m_Frame.iconRetries;
+        return true;
+    }
+    void RetryIcon(PluginSDK::PriceResult& price, const std::string& priceName,
+                   std::chrono::steady_clock::time_point& retryAt) {
+        const double t0 = PerfNowMs();
+        retryAt = m_FrameNow + kIconRetryInterval;
+        const PluginSDK::PriceResult again = ctx()->Prices.LookupPrice(priceName);
+        if (again.found && !again.iconPath.empty()) price.iconPath = again.iconPath;
+        m_Frame.iconRetryMs += PerfNowMs() - t0;
+    }
+
+    // An item's price and the English name it was priced by ("" when priced by the shown name).
+    struct ItemQuote {
+        PluginSDK::PriceResult price;
+        std::string english;
+        // The name the price rules compare (the selected currency is never priced on itself).
+        std::string IdentityName(const std::string& shown) const { return english.empty() ? shown : english; }
+    };
+
+    // An item's price as the memo keeps it, per item address: the name it was priced under,
+    // what the snapshot showed of the item then (a fingerprint: the address may later hold
+    // another item), and the rarity when the price's category needs it (read once, kept
+    // across inventory reads). Dropped with the prices (InvalidatePrices), on an area change,
+    // and when the address holds another item.
+    struct ItemMemo {
+        std::string name;
+        uint64_t fingerprint = 0;
+        ItemQuote quote;
+        int rarity = -1;   // -1: not read (the category needs none)
+        uint64_t lastUseFrame = 0;
+        std::chrono::steady_clock::time_point iconRetryAt{};   // IconDue
+    };
+
+    static uint64_t HashCombine(uint64_t seed, uint64_t value) {
+        return seed ^ (value + 0x9E3779B97F4A7C15ull + (seed << 6) + (seed >> 2));
+    }
+    static uint64_t NameFingerprint(const std::string& name) {
+        return HashCombine(0x6E616D65ull, std::hash<std::string>{}(name));
+    }
+    // What the host's snapshot shows of an inventory item: another item at the same address
+    // (the game reuses freed item memory) gets another fingerprint.
+    static uint64_t ItemFingerprint(const PluginSDK::InventoryItem& item, const std::string& name) {
+        uint64_t h = NameFingerprint(name);
+        h = HashCombine(h, std::hash<std::string>{}(item.Path));
+        h = HashCombine(h, std::hash<std::string>{}(item.UniqueName));
+        h = HashCombine(h, std::hash<std::string>{}(item.BaseTypeName));
+        h = HashCombine(h, (static_cast<uint64_t>(item.ItemLevel) << 32) ^
+                           (static_cast<uint64_t>(item.Width) << 16) ^ static_cast<uint64_t>(item.Height));
+        return HashCombine(h, (item.IsIdentified ? 1u : 0u) | (item.IsCorrupted ? 2u : 0u));
+    }
+
+    ItemMemo* FindItemMemo(uintptr_t address, const std::string& name, uint64_t fingerprint) {
+        auto it = m_ItemMemo.find(address);
+        if (it == m_ItemMemo.end() || it->second.fingerprint != fingerprint || it->second.name != name)
+            return nullptr;
+        it->second.lastUseFrame = m_FrameIndex;
+        return &it->second;
+    }
+
+    // Prices an item (a host lookup: ~30 game reads and up to two price-database searches)
+    // and keeps it in the memo, replacing what the address held before.
+    ItemMemo& StoreItemMemo(uintptr_t address, const std::string& name, uint64_t fingerprint) {
+        ItemQuote q;
+        if (ctx()->Prices.CanLookupByItem()) {
+            q.price = ctx()->Prices.LookupPriceByItem(address, &q.english);
+            if (q.english.empty()) q.price = CachedLookupPrice(name);   // the item could not be read
+        } else {
+            q.price = CachedLookupPrice(name);   // an older host prices by the shown name
+        }
+        ++m_Frame.priceLookups;
+        if (m_ItemMemo.size() >= kItemMemoCap && m_ItemMemo.find(address) == m_ItemMemo.end())
+            EvictItemMemo();
+        ItemMemo& memo = m_ItemMemo[address];
+        memo = ItemMemo{};
+        memo.name = name;
+        memo.fingerprint = fingerprint;
+        memo.quote = std::move(q);
+        memo.lastUseFrame = m_FrameIndex;
+        memo.iconRetryAt = m_FrameNow + kIconRetryInterval;
+        return memo;
+    }
+
+    // The memo is full: the items no grid drew in this frame or the last one go (a tab looked
+    // at earlier, items sold or moved); the drawn ones keep their prices. Before 1.1.1 a full
+    // memo was cleared, and every drawn item was priced again in one frame.
+    void EvictItemMemo() {
+        for (auto it = m_ItemMemo.begin(); it != m_ItemMemo.end(); ) {
+            if (it->second.lastUseFrame + 1 < m_FrameIndex) it = m_ItemMemo.erase(it);
+            else ++it;
+        }
+        if (m_ItemMemo.size() >= kItemMemoCap) m_ItemMemo.clear();   // more items drawn than it holds
+    }
+
+    // The per-frame budget for pricing drawn items the memo does not hold: kResolvesPerFrame
+    // items and kResolveBudgetMs. Everything-must-be-priced-again moments (the first read in an
+    // area, a price revision, a custom price saved) are spread over frames this way; the
+    // prices already known are drawn meanwhile, stale ones never.
+    bool TakeResolveBudget() {
+        if (m_Frame.itemResolves >= kResolvesPerFrame) return false;
+        if (m_Frame.itemResolves > 0 && m_Frame.resolveMs >= kResolveBudgetMs) return false;
+        ++m_Frame.itemResolves;
+        return true;
+    }
+
+    // Prices an inventory item into the memo, with its rarity when the price's category needs
+    // it (the unique-category guard, see ResolveGroundItem): read once here and kept with the
+    // price. The rarity is never taken from the snapshot's unique name: the host fills that from
+    // the item's Words, which an identified rare carries too (its random two-word name), and the
+    // base of a rare can be priced in a unique category (the base-type alias of its uniques).
+    ItemMemo& PriceInventoryItem(const PluginSDK::InventoryItem& item, const std::string& name,
+                                 uint64_t fingerprint) {
+        ItemMemo& memo = StoreItemMemo(item.Address, name, fingerprint);
+        if (memo.quote.price.found && IsUniqueCategory(memo.quote.price.category)) {
+            ++m_Frame.rarityReads;
+            memo.rarity = ctx()->Inventory.ReadItemRarity(item.Address);
+        }
+        return memo;
+    }
+
+    // A drawn inventory item's memo; nullptr while it waits for the budget of a later frame.
+    // A price found without its icon (the icon was still downloading) asks for the icon again
+    // now and then (IconDue).
+    const ItemMemo* DrawnItemPrice(const PluginSDK::InventoryItem& item, const std::string& name) {
+        if (!item.Address) {
+            m_NoAddressMemo.quote = { CachedLookupPrice(name), {} };
+            return &m_NoAddressMemo;
+        }
+        const uint64_t fingerprint = ItemFingerprint(item, name);
+        if (ItemMemo* memo = FindItemMemo(item.Address, name, fingerprint)) {
+            if (m_ShowItemIcons && IconDue(memo->quote.price, memo->iconRetryAt) && TakeIconRetry())
+                RetryIcon(memo->quote.price, memo->quote.IdentityName(name), memo->iconRetryAt);
+            return memo;
+        }
+        if (!TakeResolveBudget()) {
+            ++m_Frame.pendingItems;
+            return nullptr;
+        }
+        const double t0 = PerfNowMs();
+        ItemMemo& memo = PriceInventoryItem(item, name, fingerprint);
+        const double spent = PerfNowMs() - t0;
+        m_Frame.resolveMs += spent;
+        m_PerfLookupMs += spent;
+        return &memo;
+    }
+
+    // The price of an item (an inventory item, or a WorldItem entity on the ground) by its
+    // identity (desktop 371+: the host prices its unique, unidentified-unique art or base type by
+    // the English name, so every game language gets the English item's price); else by `name`,
+    // the name the game shows: an older host, no address, or an item the host could not read.
+    // A known item without a price is never priced by its shown name. Memoized per address
+    // (ItemMemo) beside CachedLookupPrice and cleared with it; render thread only.
+    ItemQuote CachedItemPrice(uintptr_t address, const std::string& name) {
+        if (!address) return { CachedLookupPrice(name), {} };
+        const uint64_t fingerprint = NameFingerprint(name);
+        if (const ItemMemo* memo = FindItemMemo(address, name, fingerprint)) return memo->quote;
+        return StoreItemMemo(address, name, fingerprint).quote;
+    }
+
+    // The Debug tab's price of an inventory item: the memo entry the overlay draws from. An item
+    // it prices first is priced as the overlay prices it (with its rarity): the overlay then
+    // draws from that entry.
+    ItemQuote InventoryItemQuote(const PluginSDK::InventoryItem& item, const std::string& name) {
+        if (!item.Address) return { CachedLookupPrice(name), {} };
+        const uint64_t fingerprint = ItemFingerprint(item, name);
+        if (const ItemMemo* memo = FindItemMemo(item.Address, name, fingerprint)) return memo->quote;
+        return PriceInventoryItem(item, name, fingerprint).quote;
+    }
+
+    // CachedItemPrice with the per-frame timing + match-kind counts of the Debug perf panel.
+    // Routes through the cross-frame memo, so a cache hit costs ~0 and the panel's
+    // "LookupPrice/frame" reads near-zero once the cache is warm.
+    ItemQuote TimedItemLookup(uintptr_t address, const std::string& name) {
+        double t0 = PerfNowMs();
+        ItemQuote q = CachedItemPrice(address, name);
+        m_PerfLookupMs += (PerfNowMs() - t0);
+        if (q.price.found) ++m_PerfLookupExact;
+        else               ++m_PerfLookupMiss;
+        return q;
+    }
+
+    // ========================================================================
+    // Runeshape Combinations overlay — UI tree helpers
+    // ========================================================================
+
+    // Parent address of a UI element (0 on failure / invalid).
+    uintptr_t UiParent(uintptr_t addr) {
+        return addr ? ctx()->Ui.Read(addr).ParentAddress : 0;
+    }
+
+    // Read a UI element's StringId via the host bridge (canonical StringIdPtr
+    // offset, host-narrowed to ASCII — identical to the old raw read).
+    std::string ReadUiStringId(uintptr_t elemAddr) {
+        if (!elemAddr) return std::string();
+        return ctx()->Ui.GetStringId(elemAddr);
+    }
+
+    // The panel's title and reward-label template in the game language (ctx()->Lang.GameString,
+    // desktop 371+), then the English ones (RuneshapeLabel.h). Asked again when the game language
+    // changes and every 2 s (the host may install its game texts after the first ask).
+    void RefreshRuneshapeTexts() {
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t languageRevision = ctx()->Lang.GameLanguage().revision;
+        if (!m_RsTitles.empty() && languageRevision == m_RsTextsLanguage &&
+            now - m_RsTextsAt < std::chrono::seconds(2)) return;
+        m_RsTextsAt = now;
+        m_RsTextsLanguage = languageRevision;
+        const std::string title = ctx()->Lang.GameString(std::string(NinjaRuneshape::kTitleId).c_str());
+        const std::string label = ctx()->Lang.GameString(std::string(NinjaRuneshape::kLabelId).c_str());
+        m_RsTitles = NinjaRuneshape::Candidates(title, NinjaRuneshape::kEnglishTitle);
+        m_RsTemplates = NinjaRuneshape::Candidates(label, NinjaRuneshape::kEnglishTemplate);
+    }
+
+    // Parse a reward label ("3x Orb of Augmentation", "Сфера усиления (3)", ...) -> {qty, name};
+    // a label no template reads -> {1, label}. Returns false for labels we never price: the panel
+    // title, the unused tab placeholders, and skill rewards. Generic unique-class rewards stay in
+    // the lookup path: the central price matcher rejects automatic aliases for unspecified
+    // categories, while an explicit custom price remains a valid user override.
+    // The panel texts are the ones RefreshRuneshapeTexts last read (the discovery and each scan
+    // refresh them first).
+    bool ParseReward(const std::string& label, int& outQty, std::string& outName) const {
+        return NinjaRuneshape::ParseReward(label, m_RsTitles, m_RsTemplates, outQty, outName);
+    }
+
+    // Return a recipe row's reward-label element: the first child that carries a
+    // non-empty StringId (the symbol icons carry none). 0 if the row has no label.
+    uintptr_t GetRowLabelElement(uintptr_t row) {
+        if (!row) return 0;
+        for (uintptr_t c : ctx()->Ui.GetChildren(row)) {
+            if (c && !ctx()->Ui.GetStringId(c).empty())
+                return c;
+        }
+        return 0;
+    }
+
+    // A displayed recipe row has rune-symbol icon children (~50x50 unscaled). The
+    // label-only reward-pool rows ("Bonus Reward", ...) have none — this tells the
+    // recipe list apart from pools during discovery.
+    bool RowHasSymbol(uintptr_t row) {
+        if (!row) return false;
+        for (uintptr_t c : ctx()->Ui.GetChildren(row)) {
+            if (!c) continue;
+            PluginSDK::UiElement e = ctx()->Ui.Read(c);
+            if (e.Valid && e.UnscaledWidth >= 30.0f && e.UnscaledWidth <= 80.0f
+                        && e.UnscaledHeight >= 30.0f && e.UnscaledHeight <= 80.0f)
+                return true;
+        }
+        return false;
+    }
+
+    // Count a recipe row's rune-symbol children (same ~50x50 heuristic as
+    // RowHasSymbol) — the row's combination size, used to disambiguate
+    // same-name rewards coming from different-size recipes.
+    int CountRowSymbols(uintptr_t row) {
+        if (!row) return 0;
+        int n = 0;
+        for (uintptr_t c : ctx()->Ui.GetChildren(row)) {
+            if (!c) continue;
+            PluginSDK::UiElement e = ctx()->Ui.Read(c);
+            if (e.Valid && e.UnscaledWidth >= 30.0f && e.UnscaledWidth <= 80.0f
+                        && e.UnscaledHeight >= 30.0f && e.UnscaledHeight <= 80.0f)
+                ++n;
+        }
+        return n;
+    }
+
+    // The panel search (FindRuneshapeRowList), a breadth-first walk that goes on across frames:
+    // the visible UI tree from the true root to the panel's title (kTitleWalkNodes elements at
+    // most), then the panel's window to one recipe row's label (kRecipeWalkNodes at most), at most
+    // kUiWalkNodesPerFrame elements and kUiWalkBudgetMs a frame. Before 1.1.1 both walks ran in
+    // one frame: up to 48,000 elements, about five game reads each.
+    struct RuneshapeWalk {
+        enum class Phase { Idle, Title, Recipe };
+        Phase phase = Phase::Idle;
+        uintptr_t urs = 0;      // the true UI root (the title phase's root)
+        uintptr_t root = 0;     // this phase's root: urs, or the panel's window
+        std::vector<uintptr_t> queue;
+        size_t head = 0;
+        std::unordered_set<uintptr_t> seen;
+        int visited = 0;        // elements walked in this phase
+        void Start(Phase p, uintptr_t r) {
+            phase = p; root = r; queue.assign(1, r); head = 0; seen.clear(); visited = 0;
+        }
+        void Stop() { phase = Phase::Idle; queue.clear(); seen.clear(); }
+        bool Active() const { return phase != Phase::Idle; }
+    };
+
+    // The search ended, found or not: its backoff counts from here.
+    void FinishRuneshapeWalk() {
+        m_RsWalk.Stop();
+        m_RuneshapeDiscover.Done(m_FrameIndex);
+    }
+
+    // Walks on within this frame's budget. Returns the recipe list once found (and caches it
+    // with the panel's window), else 0: still walking, or not found (the walk ended).
+    uintptr_t AdvanceRuneshapeWalk() {
+        RuneshapeWalk& w = m_RsWalk;
+        const double t0 = PerfNowMs();
+        int walked = 0;
+        while (w.Active()) {
+            if (m_Frame.uiNodes >= kUiWalkNodesPerFrame ||
+                (walked > 0 && PerfNowMs() - t0 >= kUiWalkBudgetMs)) return 0;   // on the next frame
+            const bool title = w.phase == RuneshapeWalk::Phase::Title;
+            if (w.head >= w.queue.size() || w.visited >= (title ? kTitleWalkNodes : kRecipeWalkNodes)) {
+                FinishRuneshapeWalk();   // not found
+                return 0;
+            }
+            const uintptr_t node = w.queue[w.head++];
+            if (!node || !w.seen.insert(node).second) continue;
+            ++w.visited;
+            ++walked;
+            ++m_Frame.uiNodes;
+            const std::string id = ReadUiStringId(node);
+            if (title) {
+                // The title is the stable anchor; the visible-pruned walk reaches it only while
+                // the panel is open (its ancestor chain is visible then), which also keeps it
+                // cheap. The title in the game language and the English one (one walk).
+                if (!id.empty() && NinjaRuneshape::TitleMatches(id, m_RsTitles)) {
+                    // Walk up to the panel's top-level window (the direct child of urs). Its own
+                    // visible bit is the open/closed gate used by ScanRuneshapeRows.
+                    uintptr_t window = node;
+                    for (int i = 0; i < 16; i++) {
+                        uintptr_t p = UiParent(window);
+                        if (p == w.urs || p == 0) break;
+                        window = p;
+                    }
+                    w.Start(RuneshapeWalk::Phase::Recipe, window);
+                    continue;
+                }
+                if (node == w.root || ctx()->Ui.IsVisible(node)) {
+                    for (uintptr_t c : ctx()->Ui.GetChildren(node))
+                        if (c && !w.seen.count(c)) w.queue.push_back(c);
+                }
+                continue;
+            }
+            // One recipe-row label inside the window: a reward label whose row (its parent) has
+            // rune-symbol children, i.e. a real recipe row, not a flat reward-pool entry. Its
+            // grandparent is the row-list: label.parent == row, row.parent == list.
+            if (!id.empty()) {
+                int qty; std::string name;
+                if (ParseReward(id, qty, name) && RowHasSymbol(ctx()->Ui.Read(node).ParentAddress)) {
+                    const uintptr_t window = w.root;
+                    const uintptr_t row = UiParent(node);
+                    const uintptr_t list = row ? UiParent(row) : 0;
+                    FinishRuneshapeWalk();
+                    if (!list) return 0;
+                    m_RuneshapeWindowAddr = window;
+                    m_RuneshapeListAddr = list;
+                    return list;
+                }
+            }
+            for (uintptr_t c : ctx()->Ui.GetChildren(node))
+                if (c && !w.seen.count(c)) w.queue.push_back(c);
+        }
+        return 0;
+    }

@@ -1,0 +1,534 @@
+
+        private static async Task<RatePair> UpdateScoutRatesAsync(
+            string leagueEscaped,
+            double divChaos,
+            double exChaos,
+            ProviderFetchState health)
+        {
+            try
+            {
+                var json = await TryGetStringAsync($"{ScoutApiBaseUrl}/Leagues", health).ConfigureAwait(false);
+                if (json != null)
+                {
+                    var token = ParseScoutResponse(json);
+                    var leagues = token as JArray;
+                    if (leagues == null && token is JObject root)
+                    {
+                        leagues = root["value"] as JArray ?? root["Value"] as JArray;
+                    }
+
+                    if (leagues == null) return new RatePair(divChaos, exChaos);
+
+                    foreach (var league in leagues)
+                    {
+                        if (!string.Equals(league["Value"]?.ToString(), configuredLeague, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        var chaosDiv = league["ChaosDivinePrice"]?.Value<double?>() ?? 0;
+                        if (chaosDiv > 0) divChaos = chaosDiv;
+
+                        var divEx = league["DivinePrice"]?.Value<double?>() ?? 0;
+                        if (divEx > 0 && chaosDiv > 0)
+                            exChaos = chaosDiv / divEx;
+                        break;
+                    }
+                }
+            }
+            catch { }
+
+            if (health.FailedRepeatedly)
+            {
+                return new RatePair(divChaos, exChaos);
+            }
+
+            try
+            {
+                var url = $"{ScoutApiBaseUrl}/Leagues/{leagueEscaped}/Currencies/ByCategory?Category=currency&ReferenceCurrency=chaos&PerPage=250&Page=1";
+                var json = await TryGetStringAsync(url, health).ConfigureAwait(false);
+                if (json == null) return new RatePair(divChaos, exChaos);
+                var items = (ParseScoutResponse(json) as JObject)?["Items"] as JArray;
+                if (items != null)
+                {
+                    foreach (var item in items)
+                    {
+                        var text = item["Text"]?.ToString();
+                        var price = item["CurrentPrice"]?.Value<double?>() ?? 0;
+                        if (string.IsNullOrEmpty(text) || price <= 0) continue;
+
+                        if (text.Contains("Divine Orb", StringComparison.OrdinalIgnoreCase))
+                            divChaos = price;
+                        if (text.Contains("Exalted Orb", StringComparison.OrdinalIgnoreCase))
+                            exChaos = price;
+                    }
+                }
+            }
+            catch { }
+
+            return new RatePair(divChaos, exChaos);
+        }
+
+        private static JToken ParseScoutResponse(string json)
+        {
+            var token = JToken.Parse(json);
+            if (token.Type == JTokenType.String && token.Value<string>() is { } nestedJson)
+            {
+                token = JToken.Parse(nestedJson);
+            }
+
+            return token;
+        }
+
+        private static async Task FetchScoutCurrencyCategoryAsync(
+            string leagueEscaped,
+            string category,
+            Dictionary<string, double> flat,
+            Dictionary<string, string> pathNames,
+            ProviderFetchState health)
+        {
+            var page = 1;
+            var pages = 1;
+            while (page <= pages)
+            {
+                try
+                {
+                    var url = $"{ScoutApiBaseUrl}/Leagues/{leagueEscaped}/Currencies/ByCategory?Category={category}&ReferenceCurrency=chaos&PerPage=250&Page={page}";
+                    var json = await TryGetStringAsync(url, health).ConfigureAwait(false);
+                    if (json == null) break;
+                    if (ParseScoutResponse(json) is not JObject data) break;
+                    pages = data["Pages"]?.Value<int?>() ?? 1;
+
+                    if (data["Items"] is not JArray items) break;
+
+                    foreach (var item in items.OfType<JObject>())
+                    {
+                        var price = item["CurrentPrice"]?.Value<double?>() ?? 0;
+                        if (price <= 0) continue;
+
+                        var text = item["Text"]?.ToString();
+                        var metadata = item["ItemMetadata"] as JObject;
+                        AddFlatPrice(flat, text, price);
+                        AddFlatPrice(flat, item["ApiId"]?.ToString(), price);
+                        AddFlatPrice(flat, metadata?["name"]?.ToString(), price);
+                        AddFlatPrice(flat, metadata?["base_type"]?.ToString(), price);
+                        IndexPathName(pathNames, item["ApiId"]?.ToString(), text);
+                        IndexPathName(pathNames, ExtractIconBasename(item["IconUrl"]?.ToString()), text);
+                    }
+                }
+                catch { break; }
+
+                page++;
+            }
+        }
+
+        private static async Task FetchScoutUniqueCategoryAsync(
+            string leagueEscaped,
+            string category,
+            Dictionary<string, List<UniquePriceListing>> uniques,
+            Dictionary<string, string> pathNames,
+            ProviderFetchState health)
+        {
+            var page = 1;
+            var pages = 1;
+            while (page <= pages)
+            {
+                try
+                {
+                    var url = $"{ScoutApiBaseUrl}/Leagues/{leagueEscaped}/Uniques/ByCategory?Category={category}&ReferenceCurrency=chaos&PerPage=250&Page={page}";
+                    var json = await TryGetStringAsync(url, health).ConfigureAwait(false);
+                    if (json == null) break;
+                    if (ParseScoutResponse(json) is not JObject data) break;
+                    pages = data["Pages"]?.Value<int?>() ?? 1;
+                    if (data["Items"] is not JArray items) break;
+
+                    foreach (var item in items.OfType<JObject>())
+                    {
+                        var price = item["CurrentPrice"]?.Value<double?>() ?? 0;
+                        if (price <= 0) continue;
+
+                        var metadata = item["ItemMetadata"] as JObject;
+                        var listing = new UniquePriceListing
+                        {
+                            Name = item["Name"]?.ToString() ?? string.Empty,
+                            Text = item["Text"]?.ToString() ?? string.Empty,
+                            BaseType = item["Type"]?.ToString() ?? metadata?["base_type"]?.ToString() ?? string.Empty,
+                            PriceChaos = price,
+                            ExplicitMods = CombineModLists(
+                                ReadScoutModList(metadata?["implicit_mods"]),
+                                ReadScoutModList(metadata?["explicit_mods"])),
+                        };
+
+                        AddUniqueListing(uniques, listing);
+                        IndexPathName(pathNames, ExtractIconBasename(item["IconUrl"]?.ToString()), listing.Name);
+                        IndexPathName(pathNames, listing.Name, listing.Name);
+                    }
+                }
+                catch { break; }
+
+                page++;
+            }
+        }
+
+        private static string SourceName(int source) => source == SourcePoeNinja ? "poe.ninja" : "poe2scout";
+
+        private sealed class ProviderFetchState
+        {
+            private const int FailureThreshold = 2;
+
+            public int SuccessfulRequests { get; private set; }
+
+            public int ConsecutiveFailures { get; private set; }
+
+            public bool FailedRepeatedly => this.ConsecutiveFailures >= FailureThreshold;
+
+            public void RecordSuccess()
+            {
+                this.SuccessfulRequests++;
+                this.ConsecutiveFailures = 0;
+            }
+
+            public void RecordRateLimit() => this.ConsecutiveFailures = FailureThreshold;
+
+            public void RecordFailure() => this.ConsecutiveFailures++;
+        }
+
+        private static List<string> ReadScoutModList(JToken? token)
+        {
+            var mods = new List<string>();
+            if (token is not JArray entries)
+                return mods;
+
+            foreach (var entry in entries)
+            {
+                var description = entry switch
+                {
+                    JValue { Type: JTokenType.String } value => value.Value<string>(),
+                    JObject value => value["description"]?.ToString(),
+                    _ => null,
+                };
+
+                if (!string.IsNullOrWhiteSpace(description))
+                    mods.Add(description.Trim());
+            }
+
+            return mods;
+        }
+
+        private static List<string> CombineModLists(IReadOnlyList<string>? first, IReadOnlyList<string>? second)
+        {
+            var mods = new List<string>();
+            if (first != null) mods.AddRange(first);
+            if (second != null) mods.AddRange(second);
+            return mods;
+        }
+
+        private static void IndexPathName(Dictionary<string, string> pathNames, string? pathBasename, string? displayName)
+        {
+            if (string.IsNullOrWhiteSpace(pathBasename) || string.IsNullOrWhiteSpace(displayName)) return;
+            pathNames[NormalizeKey(pathBasename)] = displayName.Trim();
+        }
+
+        private static string ExtractIconBasename(string? iconUrl)
+        {
+            if (string.IsNullOrWhiteSpace(iconUrl)) return string.Empty;
+
+            var withoutQuery = iconUrl.Split('?')[0];
+            var file = withoutQuery.Split('/').LastOrDefault();
+            if (string.IsNullOrWhiteSpace(file)) return string.Empty;
+
+            var dot = file.LastIndexOf('.');
+            return dot > 0 ? file[..dot] : file;
+        }
+
+        private static void AddFlatPrice(Dictionary<string, double> flat, string? key, double price)
+        {
+            if (string.IsNullOrWhiteSpace(key) || price <= 0) return;
+            var norm = NormalizeKey(key);
+            if (!flat.ContainsKey(norm) || flat[norm] < price)
+                flat[norm] = price;
+        }
+
+        private static void AddUniqueListing(Dictionary<string, List<UniquePriceListing>> uniques, UniquePriceListing listing)
+        {
+            if (string.IsNullOrWhiteSpace(listing.Name)) return;
+
+            void add(string key)
+            {
+                if (string.IsNullOrWhiteSpace(key)) return;
+                var norm = NormalizeKey(key);
+                if (!uniques.TryGetValue(norm, out var list))
+                {
+                    list = new List<UniquePriceListing>();
+                    uniques[norm] = list;
+                }
+                list.Add(listing);
+            }
+
+            add(listing.Name);
+            add(listing.Text);
+            if (!string.IsNullOrWhiteSpace(listing.BaseType))
+                add($"{listing.Name} {listing.BaseType}");
+        }
+
+        private static async Task<RatePair> FetchFromNinjaAsync(
+            Dictionary<string, double> flat,
+            Dictionary<string, string> pathNames,
+            double divChaos,
+            double exChaos,
+            ProviderFetchState health)
+        {
+            var leagueParam = Uri.EscapeDataString(configuredLeague).Replace("%20", "+");
+
+            foreach (var type in NinjaExchangeTypes)
+            {
+                var url = $"https://poe.ninja/poe2/api/economy/exchange/current/overview?league={leagueParam}&type={type}";
+                var rates = await FetchNinjaExchangeApi(url, flat, pathNames, divChaos, exChaos, health).ConfigureAwait(false);
+                divChaos = rates.DivChaos;
+                exChaos = rates.ExChaos;
+                if (health.FailedRepeatedly) return rates;
+            }
+
+            return await FetchNinjaStashOverviewsAsync(flat, pathNames, divChaos, exChaos, health).ConfigureAwait(false);
+        }
+
+        private static async Task<RatePair> FetchNinjaStashOverviewsAsync(
+            Dictionary<string, double> flat,
+            Dictionary<string, string> pathNames,
+            double divChaos,
+            double exChaos,
+            ProviderFetchState health)
+        {
+            var leagueParam = Uri.EscapeDataString(configuredLeague).Replace("%20", "+");
+
+            foreach (var type in NinjaStashTypes)
+            {
+                var url = $"https://poe.ninja/poe2/api/economy/stash/current/item/overview?league={leagueParam}&type={type}";
+                exChaos = await FetchNinjaStashApi(url, flat, pathNames, divChaos, exChaos, health).ConfigureAwait(false);
+                if (health.FailedRepeatedly) break;
+            }
+
+            return new RatePair(divChaos, exChaos);
+        }
+
+        private static async Task<RatePair> FetchNinjaExchangeApi(
+            string url,
+            Dictionary<string, double> flat,
+            Dictionary<string, string> pathNames,
+            double divChaos,
+            double exChaos,
+            ProviderFetchState health)
+        {
+            try
+            {
+                var response = await TryGetStringAsync(url, health).ConfigureAwait(false);
+                if (response == null) return new RatePair(divChaos, exChaos);
+                var data = JObject.Parse(response);
+
+                var primaryCurrency = data["core"]?["primary"]?.ToString() ?? "divine";
+                var rateToken = data["core"]?["rates"]?["exalted"];
+                if (rateToken != null)
+                {
+                    var r = rateToken.Value<double>();
+                    if (r > 0) DivineToExaltedRate = r;
+                }
+
+                var idToName = new Dictionary<string, string>();
+                var idToIcon = new Dictionary<string, string>();
+                if (data["items"] is JArray itemsArray)
+                {
+                    foreach (var item in itemsArray)
+                    {
+                        var id = item["id"]?.ToString();
+                        if (id == null) continue;
+                        var name = item["name"]?.ToString();
+                        if (name != null) idToName[id] = name;
+                        var icon = item["image"]?.ToString() ?? item["icon"]?.ToString();
+                        if (!string.IsNullOrEmpty(icon)) idToIcon[id] = icon;
+                    }
+                }
+
+                if (data["lines"] is JArray lines)
+                {
+                    foreach (var line in lines)
+                    {
+                        var id = line["id"]?.ToString();
+                        if (id == null || !idToName.TryGetValue(id, out var name)) continue;
+
+                        var pval = line["primaryValue"]?.Value<double>() ?? 0.0;
+                        if (pval <= 0) continue;
+
+                        var chaos = PrimaryValueToChaos(pval, primaryCurrency, divChaos, exChaos);
+                        AddFlatPrice(flat, name, chaos);
+                        if (idToIcon.TryGetValue(id, out var iconUrl))
+                            IndexPathName(pathNames, ExtractIconBasename(iconUrl), name);
+
+                        if (name.Contains("Divine", StringComparison.OrdinalIgnoreCase))
+                            divChaos = chaos;
+                        if (name.Contains("Exalted", StringComparison.OrdinalIgnoreCase))
+                            exChaos = chaos;
+                    }
+                }
+            }
+            catch { }
+
+            return new RatePair(divChaos, exChaos);
+        }
+
+        private static async Task<double> FetchNinjaStashApi(
+            string url,
+            Dictionary<string, double> flat,
+            Dictionary<string, string> pathNames,
+            double divChaos,
+            double exChaos,
+            ProviderFetchState health)
+        {
+            try
+            {
+                var response = await TryGetStringAsync(url, health).ConfigureAwait(false);
+                if (response == null) return exChaos;
+                var data = JObject.Parse(response);
+
+                var primaryCurrency = data["core"]?["primary"]?.ToString() ?? "exalted";
+                var rateToken = data["core"]?["rates"]?["exalted"];
+                if (rateToken != null)
+                {
+                    var r = rateToken.Value<double>();
+                    if (r > 0) DivineToExaltedRate = r;
+                }
+
+                if (data["lines"] is JArray lines)
+                {
+                    foreach (var line in lines)
+                    {
+                        var name = line["name"]?.ToString();
+                        var baseType = line["baseType"]?.ToString() ?? string.Empty;
+                        var pval = line["primaryValue"]?.Value<double>() ?? 0.0;
+                        if (string.IsNullOrEmpty(name) || pval <= 0) continue;
+
+                        var chaos = PrimaryValueToChaos(pval, primaryCurrency, divChaos, exChaos);
+                        var cacheKey = BuildStashCacheKey(name, baseType);
+                        AddFlatPrice(flat, cacheKey, chaos);
+                        var icon = line["icon"]?.ToString() ?? line["image"]?.ToString();
+                        IndexPathName(pathNames, ExtractIconBasename(icon), name);
+                    }
+                }
+            }
+            catch { }
+
+            return exChaos;
+        }
+
+        private static double PrimaryValueToChaos(double value, string primaryCurrency, double divChaos, double exChaos)
+        {
+            if (primaryCurrency.Equals("divine", StringComparison.OrdinalIgnoreCase))
+                return value * (divChaos > 0 ? divChaos : 1.0);
+
+            return value * (exChaos > 0 ? exChaos : 0.1);
+        }
+
+        private static string BuildStashCacheKey(string name, string baseType)
+        {
+            if (baseType.Contains("Runeforged", StringComparison.OrdinalIgnoreCase))
+                return $"{name} Runeforged";
+
+            if (baseType.Contains("Runemastered", StringComparison.OrdinalIgnoreCase))
+                return $"{name} Runemastered";
+
+            return name;
+        }
+
+        private static string NormalizeKey(string key)
+        {
+            if (string.IsNullOrWhiteSpace(key)) return string.Empty;
+            return Regex.Replace(key.Trim().ToLowerInvariant(), @"[^a-z0-9]+", "");
+        }
+
+        private static bool TryLoadCacheFromDisk()
+        {
+            if (string.IsNullOrEmpty(cacheFilePath) || !File.Exists(cacheFilePath)) return false;
+
+            try
+            {
+                var snapshot = JsonConvert.DeserializeObject<PriceCacheSnapshot>(File.ReadAllText(cacheFilePath));
+
+                // Written by a different (older) plugin version, or missing required data: discard it
+                // entirely so we never trust a stale-schema cache. A fresh fetch rebuilds it.
+                if (snapshot == null || snapshot.CacheVersion != CacheSchemaVersion || snapshot.FlatPricesChaos == null)
+                {
+                    DeleteCacheFromDisk();
+                    return false;
+                }
+
+                // Valid cache, but for a different source/league than currently selected — leave the file
+                // (the next fetch overwrites it) and just fall through to refetch.
+                if (snapshot.PriceSource != configuredSource) return false;
+                if (!string.Equals(snapshot.League, configuredLeague, StringComparison.OrdinalIgnoreCase)) return false;
+
+                lock (Gate)
+                {
+                    flatPricesChaos = new Dictionary<string, double>(snapshot.FlatPricesChaos, StringComparer.OrdinalIgnoreCase);
+                    uniqueListingsByName = snapshot.UniqueListings != null
+                        ? new Dictionary<string, List<UniquePriceListing>>(snapshot.UniqueListings, StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, List<UniquePriceListing>>(StringComparer.OrdinalIgnoreCase);
+                    pathBasenameToItemName = snapshot.PathBasenameToItemName != null
+                        ? new Dictionary<string, string>(snapshot.PathBasenameToItemName, StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    chaosPerDivine = snapshot.ChaosPerDivine > 0 ? snapshot.ChaosPerDivine : chaosPerDivine;
+                    chaosPerExalted = snapshot.ChaosPerExalted > 0 ? snapshot.ChaosPerExalted : chaosPerExalted;
+                    if (chaosPerExalted > 0)
+                        DivineToExaltedRate = chaosPerDivine / chaosPerExalted;
+                    lastFetchTime = snapshot.LastFetchUtc;
+                    LoadedItemCount = flatPricesChaos.Count + uniqueListingsByName.Values.Sum(v => v.Count);
+                }
+
+                return true;
+            }
+            catch
+            {
+                // Corrupt / unreadable / incompatible cache from an older version: remove it so it can't
+                // keep failing, and fall back to a fresh fetch.
+                DeleteCacheFromDisk();
+                return false;
+            }
+        }
+
+        private static void DeleteCacheFromDisk()
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(cacheFilePath) && File.Exists(cacheFilePath))
+                {
+                    File.Delete(cacheFilePath);
+                }
+            }
+            catch { }
+        }
+
+        private static void SaveCacheToDisk()
+        {
+            if (string.IsNullOrEmpty(cacheFilePath)) return;
+
+            try
+            {
+                PriceCacheSnapshot snapshot;
+                lock (Gate)
+                {
+                    snapshot = new PriceCacheSnapshot
+                    {
+                        CacheVersion = CacheSchemaVersion,
+                        PriceSource = configuredSource,
+                        League = configuredLeague,
+                        LastFetchUtc = lastFetchTime,
+                        ChaosPerDivine = chaosPerDivine,
+                        ChaosPerExalted = chaosPerExalted,
+                        FlatPricesChaos = new Dictionary<string, double>(flatPricesChaos, StringComparer.OrdinalIgnoreCase),
+                        UniqueListings = new Dictionary<string, List<UniquePriceListing>>(uniqueListingsByName, StringComparer.OrdinalIgnoreCase),
+                        PathBasenameToItemName = new Dictionary<string, string>(pathBasenameToItemName, StringComparer.OrdinalIgnoreCase),
+                    };
+                }
+
+                File.WriteAllText(cacheFilePath, JsonConvert.SerializeObject(snapshot, Formatting.Indented));
+            }
+            catch { }
+        }
+    }
+}

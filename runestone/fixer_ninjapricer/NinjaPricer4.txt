@@ -1,0 +1,587 @@
+
+    // Find (and cache) the recipe row-list of the open "Runeshape Combinations"
+    // panel (the list whose rows carry rune symbols — not the flat reward pools).
+    // Returns 0 when the panel isn't present. Once cached, the address is
+    // revalidated cheaply on every call (no walk); the expensive walk is
+    // backed off to 800 ms while the host lists a Runeshape device in the area,
+    // and to 5 s otherwise, so a closed panel (the common case) costs little.
+    // A walk that does not end in its first frame goes on in the next ones (DrawFrame).
+    uintptr_t FindRuneshapeRowList() {
+        // Fast path: cached list still hosts at least one reward row?
+        if (m_RuneshapeListAddr) {
+            for (uintptr_t row : ctx()->Ui.GetChildren(m_RuneshapeListAddr)) {
+                if (GetRowLabelElement(row)) return m_RuneshapeListAddr;
+            }
+            m_RuneshapeListAddr = 0;   // stale — rediscover below
+            m_RuneshapeWindowAddr = 0;
+        }
+        if (m_RsWalk.Active()) return AdvanceRuneshapeWalk();   // a search goes on
+
+        // Rediscovery backoff. The cheap fast-path above handles the steady state
+        // (open panel, cached list), so this only gates the expensive visible-tree
+        // BFS while no list is cached — i.e. before the first open in an area, or
+        // briefly after the game tears the subtree down. 800 ms keeps first-open
+        // latency low while the visibleOnly BFS stays cheap when the panel is shut.
+        // The panel belongs to a monolith: with no Runeshape device resolved in the
+        // area (most maps) the search runs only every 5 s, a fallback in case the
+        // host resolver stops finding devices after a game patch. Both count from the END of
+        // the last search, so a search slower than its backoff cannot repeat on every frame.
+        const auto now = std::chrono::steady_clock::now();
+        if (!m_RuneshapeDiscover.Due(m_FrameIndex, now, Interval(800))) return 0;
+        if (!m_RuneshapeDiscover.Due(m_FrameIndex, now, Interval(5000)) &&
+            ctx()->Runeshape.Runeshapes().empty()) return 0;
+
+        // True UI root = parent of the HUD root that GetUiRoot() returns.
+        const uintptr_t hudRoot = ctx()->Ui.GetUiRoot();
+        const uintptr_t urs = hudRoot ? UiParent(hudRoot) : 0;
+        if (!urs) {
+            m_RuneshapeDiscover.Done(m_FrameIndex);
+            return 0;
+        }
+        RefreshRuneshapeTexts();   // the title in the game language and the English one
+        m_RsWalk.urs = urs;
+        m_RsWalk.Start(RuneshapeWalk::Phase::Title, urs);
+        return AdvanceRuneshapeWalk();
+    }
+
+    // ========================================================================
+    // Runeshape window — movable per-Runeshape overlay (KillCount pattern)
+    // ========================================================================
+
+    // Convert a chaos value to the configured display currency.
+    float ChaosToDisplay(float chaosVal, float divineInChaos, float exaltedInChaos) const {
+        switch (m_DisplayCurrency) {
+        case DisplayCurrency::Divine:
+            return (divineInChaos > 0.0f) ? chaosVal / divineInChaos : 0.0f;
+        case DisplayCurrency::Exalted:
+            return (exaltedInChaos > 0.0f) ? chaosVal / exaltedInChaos : 0.0f;
+        case DisplayCurrency::Chaos:
+        default:
+            return chaosVal;
+        }
+    }
+
+    void DrawRuneshapeWindow() {
+        auto rs = ctx()->Runeshape.Runeshapes();
+
+        bool menuVisible = ctx()->Game.IsMenuVisible();
+
+        // Hide-on-hover: vanish while the cursor sits inside LAST frame's window
+        // rect. The remembered rect is deliberately kept while hidden (the
+        // window isn't submitted then, so it can't refresh) — the window stays
+        // gone until the cursor leaves that area, preventing show/hide flicker.
+        // Never applied while the Fixer menu is open, so the window can still be
+        // configured, dragged and collapsed from the menu, and never out of the
+        // game (the rect and the mouse are game-client pixels; last frame's mode,
+        // as this runs before the window).
+        if (m_RuneshapeWinHideOnHover && !menuVisible && !m_RuneshapeWinDetached &&
+            m_RuneshapeWinRectValid) {
+            const ImVec2 mp = ImGui::GetIO().MousePos;
+            if (mp.x >= m_RuneshapeWinRectMin.x && mp.x < m_RuneshapeWinRectMax.x &&
+                mp.y >= m_RuneshapeWinRectMin.y && mp.y < m_RuneshapeWinRectMax.y) {
+                ctx()->Overlay.SetWantsOverlayInput(false);
+                return;
+            }
+        }
+
+        // Render only when there's something to show or the menu is open.
+        // While rendered in game, request interactive overlay input so the
+        // title-bar header can be dragged / collapsed even in pure overlay mode:
+        // the host (radar/render UpdateInput) only lifts WS_EX_TRANSPARENT while
+        // the cursor is over a hit-testable (non-NoInputs) window, and treats a
+        // collapsed window's title bar as hit-testable. Out of the game the window
+        // takes the mouse by itself, so no overlay input is wished for it.
+        const bool render = !(rs.empty() && !menuVisible);
+        ctx()->Overlay.SetWantsOverlayInput(render && !m_RuneshapeWinDetached);
+        if (!render) return;
+
+        // Title bar (drag handle) + collapse arrow are intentionally ENABLED.
+        // No NoInputs/NoMove: interactivity in overlay mode is gated by the host
+        // via the overlay-input request above (clicks still pass through to the
+        // game everywhere except while the cursor is over this window).
+        ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize |
+                                 ImGuiWindowFlags_NoResize |
+                                 ImGuiWindowFlags_NoSavedSettings |
+                                 ImGuiWindowFlags_NoFocusOnAppearing |
+                                 ImGuiWindowFlags_NoScrollbar;
+
+        // The host owns the window's place, collapse state and gear menu (lock,
+        // in / out of game, reset position, close). The old position fields only
+        // seed its store once. Close (the title-bar X or the gear) clears
+        // m_ShowRuneshapeWindow: re-enable via the "Runeshape window" checkbox.
+        PluginSDK::InfoWindowOptions o;
+        o.id = "runeshape";
+        o.title = I18n::Tr("rswin_title");
+        o.flags = flags;
+        o.defaultPos = ImVec2(100.0f, 100.0f);
+        o.legacyPos = ImVec2(m_RuneshapeWinX, m_RuneshapeWinY);
+        o.legacyCollapsed = m_RuneshapeWinCollapsed ? 1 : 0;
+
+        ImGui::SetNextWindowBgAlpha(m_RuneshapeWinAlpha);
+        {
+            PluginSDK::InfoWindow window(ctx()->Overlay, o, &m_ShowRuneshapeWindow);
+            const bool began = window.Began();   // also collapsed
+            if (began) m_RuneshapeWinDetached = window.Detached();
+            // Remember the in-game rect (collapsed => title bar only) for the
+            // hide-on-hover check above — it runs BEFORE the window next frame.
+            if (began && !window.Detached()) {
+                const ImVec2 wp = ImGui::GetWindowPos();
+                const ImVec2 ws = ImGui::GetWindowSize();
+                m_RuneshapeWinRectMin = wp;
+                m_RuneshapeWinRectMax = ImVec2(wp.x + ws.x, wp.y + ws.y);
+                m_RuneshapeWinRectValid = true;
+            } else if (began) {
+                m_RuneshapeWinRectValid = false;
+            }
+            if (window) DrawRuneshapeWindowContents(rs);
+        }
+        if (!m_ShowRuneshapeWindow) SaveSettings();   // closed from the title-bar X or the gear menu
+    }
+
+    // The Runeshape window's contents (the window itself is open; DrawRuneshapeWindow).
+    void DrawRuneshapeWindowContents(const std::vector<PluginSDK::Runeshape>& rs) {
+        // Fetch rates once for the whole window render.
+        auto rates = ctx()->Prices.GetRates();
+        float divInChaos  = (rates.divineInChaos  > 0.0f) ? rates.divineInChaos  : m_CachedDivineInChaos;
+        float exInChaos   = (rates.exaltedInChaos > 0.0f) ? rates.exaltedInChaos
+                          : (m_CachedExaltedInChaos > 0.0f ? m_CachedExaltedInChaos : 0.0f);
+
+        if (rs.empty()) {
+            ImGui::TextDisabled("%s", I18n::Tr("rswin_none"));
+        } else {
+            float baseFontSize = ImGui::GetFontSize() * m_TextScale;
+            const float kSquareSz = baseFontSize * 1.1f;   // small colored square
+
+            for (const auto& r : rs) {
+                auto rewards = ctx()->Runeshape.Rewards(r.entityId);
+                const bool completed = r.completed;   // activated & cleared → gray entry
+
+                // — measure rune sockets + best price (currency icon + number) so the
+                //   auto-resize header reserves room; the header shows, left to right:
+                //   [sockets] [price] [weight] (no anchor name — the anchor rune is
+                //   visible in its socket). —
+                const float lineH = ImGui::GetTextLineHeight();
+                const float slotSz  = lineH;                 // compact socket, one line tall
+                const float slotGap = 3.0f;
+                const float dotsW = (m_RsShowHdrRunes && r.holeCount > 0)
+                    ? (r.holeCount * slotSz + (r.holeCount - 1) * slotGap) : 0.0f;
+
+                bool  bestPriced = m_RsShowHdrBest &&
+                                   (r.bestIndex >= 0 &&
+                                    r.bestIndex < static_cast<int>(rewards.size()) &&
+                                    rewards[r.bestIndex].priced);
+                float bestDisplay = 0.0f;
+                const CurrencyTex* ctex = nullptr;
+                std::string bestNum, bestText;   // bestNum (icon path) OR bestText (fallback, has suffix)
+                float priceW = 0.0f;
+                if (bestPriced) {
+                    bestDisplay = ChaosToDisplay(rewards[r.bestIndex].totalChaos, divInChaos, exInChaos);
+                    bestPriced = ShouldShowPrice(rewards[r.bestIndex].name, bestDisplay);
+                }
+                if (bestPriced) {
+                    // Shared price style: icon+number, or plain text ("2.5 D").
+                    // Text is also the fallback when the icon texture is missing.
+                    ctex = (m_RuneshapeWinPriceStyle == PriceDisplayStyle::Image)
+                         ? GetCurrencyTexture(m_DisplayCurrency) : nullptr;
+                    if (ctex && ctex->valid) {
+                        bestNum = FormatPriceNumberLocal(bestDisplay);
+                        const float iw = lineH * (ctex->h ? static_cast<float>(ctex->w) / static_cast<float>(ctex->h) : 1.0f);
+                        priceW = iw + 4.0f + ImGui::CalcTextSize(bestNum.c_str()).x;
+                    } else {
+                        bestText = FormatPriceLocal(bestDisplay, m_DisplayCurrency);
+                        priceW = ImGui::CalcTextSize(bestText.c_str()).x;
+                    }
+                }
+
+                // — station best-combination weight (host RuneShape tab), shown
+                //   left of the hole dots in the header decorations —
+                char  hdrWBuf[16] = {};
+                ImU32 hdrWCol = IM_COL32(190, 190, 190, 255);
+                float hdrWW = 0.0f;
+                if (m_ShowRuneshapeWeights) {
+                    snprintf(hdrWBuf, sizeof(hdrWBuf),
+                             (r.comboWeight > 0) ? "+%d" : "%d", r.comboWeight);
+                    if (r.comboWeight > 0)      hdrWCol = IM_COL32(110, 235, 110, 255);
+                    else if (r.comboWeight < 0) hdrWCol = IM_COL32(255, 110, 110, 255);
+                    hdrWW = ImGui::CalcTextSize(hdrWBuf).x;
+                }
+
+                // Reserve header width for the left-anchored content (the label
+                // itself is just padding — sockets/price/weight draw over it).
+                const float reserve = dotsW + (priceW > 0.0f ? priceW + 10.0f : 0.0f)
+                                    + (hdrWW > 0.0f ? hdrWW + 10.0f : 0.0f) + 8.0f;
+                const float spaceW  = ImGui::CalcTextSize(" ").x;
+                const int   padCnt  = (spaceW > 0.0f) ? static_cast<int>(ceilf(reserve / spaceW)) : 0;
+
+                // — colored square (vertically centered on the framed header) —
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                if (m_RsShowHdrColor) {
+                    const float frameH = ImGui::GetFrameHeight();
+                    const float sqYOff = (frameH > kSquareSz) ? (frameH - kSquareSz) * 0.5f : 0.0f;
+                    ImVec2 p = ImGui::GetCursorScreenPos();
+                    dl->AddRectFilled(ImVec2(p.x, p.y + sqYOff),
+                                      ImVec2(p.x + kSquareSz, p.y + sqYOff + kSquareSz),
+                                      completed ? IM_COL32(120, 120, 120, 255)
+                                                : static_cast<ImU32>(r.color), 2.0f);
+                    ImGui::Dummy(ImVec2(kSquareSz, frameH));
+                    ImGui::SameLine();
+                }
+
+                // — collapsible header (per-Runeshape; ###id keyed by color so the
+                //   collapsed state persists across maps and sessions) —
+                const bool wantOpen = (m_RuneshapeCollapsed.find(r.color) == m_RuneshapeCollapsed.end());
+                ImGui::SetNextItemOpen(wantOpen);
+                char header[256];
+                snprintf(header, sizeof(header), "%s###rscol%08X",
+                         std::string(static_cast<size_t>(padCnt), ' ').c_str(),
+                         static_cast<unsigned>(r.color));
+                const bool open = ImGui::CollapsingHeader(header, ImGuiTreeNodeFlags_DefaultOpen);
+                if (open == !wantOpen) {   // user toggled this frame
+                    if (open) m_RuneshapeCollapsed.erase(r.color); else m_RuneshapeCollapsed.insert(r.color);
+                    SaveSettings();
+                }
+
+                // — header content, drawn left-to-right after the collapse arrow:
+                //   [rune sockets] [best price] [weight]. No anchor name — the
+                //   anchor rune is visible in its socket. Grayed when completed. —
+                {
+                    const ImVec2 hmin = ImGui::GetItemRectMin();
+                    const ImVec2 hmax = ImGui::GetItemRectMax(); (void)hmax;
+                    const float  midY = (hmin.y + hmax.y) * 0.5f;
+                    const ImU32  imgTint = completed ? IM_COL32(150, 150, 150, 200)
+                                                     : IM_COL32(255, 255, 255, 255);
+                    const ImU32  txtCol  = completed ? IM_COL32(150, 150, 150, 220)
+                                                     : IM_COL32(255, 255, 255, 255);
+
+                    float xl = hmin.x + ImGui::GetTreeNodeToLabelSpacing();
+
+                    // 1) rune sockets (slot 0 leftmost), game Remnant-bar look:
+                    //    RuneBgRegular/-Purple bg (purple = rare rune in that slot),
+                    //    each slot filled with the best-priced recipe's rune (anchor
+                    //    fallback when no recipe resolved), golden RunePropagation
+                    //    crown over the propagating slot(s). Falls back to circles
+                    //    when the art is missing.
+                    if (m_RsShowHdrRunes) {
+                        static const std::string kRsUi    = "Resources/runeshape/ui/";
+                        static const std::string kRsRunes = "Resources/runeshape/runes/";
+                        // Expedition2Runes row -> name (mirrors expedition2_recipes.json).
+                        static const char* kRuneNames[34] = {
+                            "Fire", "Cold", "Lightning", "Tempest", "Momentum", "Bloodletting",
+                            "Stone", "Adaptive", "Arcane", "Toxic", "Electrocuting", "Protective",
+                            "Cyclonic", "Vision", "Tidal", "Rebirth", "Prismatic", "Gasp",
+                            "Moon", "Celestial", "Opulent", "Rage", "Wisdom", "Sky",
+                            "Earth", "Life", "Bond", "Ward", "Soul", "Death",
+                            "Oath", "Time", "Power", "Bait",
+                        };
+                        const CurrencyTex* bgReg = GetItemTexture(kRsUi + "RuneBgRegular.png");
+                        const CurrencyTex* bgPur = GetItemTexture(kRsUi + "RuneBgPurple.png");
+                        const CurrencyTex* glow  = GetItemTexture(kRsUi + "RunePropagation.png");
+
+                        for (int slot = 0; slot < r.holeCount; ++slot) {
+                            bool prop = false;
+                            for (int ps : r.propagatingSlots) if (ps == slot) { prop = true; break; }
+                            int rIdx = (slot < static_cast<int>(r.bestRunes.size())) ? r.bestRunes[slot] : -1;
+                            if (rIdx < 0 && r.anchorRuneIdx >= 0 && slot == r.anchorPos)
+                                rIdx = r.anchorRuneIdx;
+                            const bool slotRare = rIdx >= 23 && rIdx <= 32;
+
+                            const ImVec2 p0(xl, midY - slotSz * 0.5f);
+                            const ImVec2 p1(xl + slotSz, midY + slotSz * 0.5f);
+                            const CurrencyTex* bg = (slotRare && bgPur) ? bgPur : bgReg;
+                            if (bg && bg->valid) {
+                                dl->AddImage(bg->id, p0, p1, ImVec2(0, 0), ImVec2(1, 1), imgTint);
+                            } else {
+                                const float dr = slotSz * 0.5f - 1.0f;
+                                dl->AddCircleFilled(ImVec2(xl + slotSz * 0.5f, midY), dr, IM_COL32(20,20,20,200));
+                                dl->AddCircleFilled(ImVec2(xl + slotSz * 0.5f, midY), dr - 1.0f,
+                                                    prop ? IM_COL32(255,210,60,255) : IM_COL32(220,220,220,235));
+                            }
+                            const CurrencyTex* runeTex = (rIdx >= 0 && rIdx < 34)
+                                ? GetItemTexture(kRsRunes + std::string(kRuneNames[rIdx]) + ".png") : nullptr;
+                            if (runeTex && runeTex->valid) {
+                                const float inset = slotSz * 0.14f;
+                                dl->AddImage(runeTex->id, ImVec2(p0.x + inset, p0.y + inset),
+                                             ImVec2(p1.x - inset, p1.y - inset),
+                                             ImVec2(0, 0), ImVec2(1, 1), imgTint);
+                            }
+                            if (prop && !completed) {   // crown only while it still matters
+                                if (glow && glow->valid) {
+                                    // Game crown proportions: 108x176 art on a 100px socket,
+                                    // arc hugging the upper rim (top ≈ centerY − 1.2·socket).
+                                    const float cx2 = xl + slotSz * 0.5f;
+                                    const float gw  = slotSz * 1.08f;
+                                    const float gt  = midY - slotSz * 1.20f;
+                                    dl->AddImage(glow->id, ImVec2(cx2 - gw * 0.5f, gt),
+                                                 ImVec2(cx2 + gw * 0.5f, gt + slotSz * 1.76f));
+                                } else if (bg && bg->valid) {
+                                    dl->AddCircle(ImVec2(xl + slotSz * 0.5f, midY),
+                                                  slotSz * 0.52f, IM_COL32(255,210,60,255), 0, 1.5f, ImDrawFlags_StrokeCenter);
+                                }
+                            }
+                            xl += slotSz + ((slot + 1 < r.holeCount) ? slotGap : 0.0f);
+                        }
+                    }
+
+                    // 2) best price (currency icon + number, or text fallback)
+                    if (bestPriced) {
+                        xl += 10.0f;
+                        if (ctex && ctex->valid) {
+                            const float iw = lineH * (ctex->h ? static_cast<float>(ctex->w) / static_cast<float>(ctex->h) : 1.0f);
+                            dl->AddImage(ctex->id, ImVec2(xl, midY - lineH * 0.5f),
+                                         ImVec2(xl + iw, midY + lineH * 0.5f),
+                                         ImVec2(0, 0), ImVec2(1, 1), imgTint);
+                            xl += iw + 4.0f;
+                            dl->AddText(ImVec2(xl, midY - lineH * 0.5f), txtCol, bestNum.c_str());
+                            xl += ImGui::CalcTextSize(bestNum.c_str()).x;
+                        } else {
+                            dl->AddText(ImVec2(xl, midY - lineH * 0.5f), txtCol, bestText.c_str());
+                            xl += ImGui::CalcTextSize(bestText.c_str()).x;
+                        }
+                    }
+
+                    // 3) combination weight
+                    if (hdrWW > 0.0f) {
+                        xl += 10.0f;
+                        dl->AddText(ImVec2(xl, midY - lineH * 0.5f),
+                                    completed ? txtCol : hdrWCol, hdrWBuf);
+                    }
+                }
+
+                // — reward rows (only when expanded); dimmed for a cleared
+                //   station. Each row is assembled from toggleable segments:
+                //   [icon] [name + qty (+ text-style price)] [image-style price]
+                //   [weight] [propagating runes]. SameLine runs BEFORE a segment
+                //   (never after it), so a hidden tail can't leak the cursor
+                //   onto the next row's line. Weight chips are governed by the
+                //   separate "Runeshape weights" checkbox, so they keep the rows
+                //   alive even with every per-element toggle off.
+                const bool anyRowElement = m_RsShowRowIcon || m_RsShowRowName ||
+                                           m_RsShowRowQty || m_RsShowRowPrice ||
+                                           m_RsShowRowPropRunes || m_ShowRuneshapeWeights;
+                if (open && !rewards.empty() && anyRowElement) {
+                    if (completed) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
+                    ImGui::Indent(kSquareSz + 4.0f);
+                    // Currency icon for the image price style (null => text style;
+                    // also the fallback when the icon texture is missing).
+                    const CurrencyTex* rowCTex =
+                        (m_RuneshapeWinPriceStyle == PriceDisplayStyle::Image)
+                        ? GetCurrencyTexture(m_DisplayCurrency) : nullptr;
+                    for (const auto& rw : rewards) {
+                        bool lineStarted = false;
+
+                        // 1) reward item icon (icon path comes from the price DB,
+                        //    so unpriced rewards have none to show)
+                        if (m_RsShowRowIcon && rw.priced) {
+                            auto pr = CachedLookupPrice(rw.name);
+                            const CurrencyTex* itex = GetItemTexture(pr.iconPath);
+                            if (itex) {
+                                float h = ImGui::GetTextLineHeight();
+                                ImGui::Image(itex->id, ImVec2(h, h));
+                                lineStarted = true;
+                            }
+                        }
+
+                        // 2) name + quantity — one text item; the TEXT-style price
+                        //    is merged into it so spacing matches the old look.
+                        std::string txt;
+                        if (m_RsShowRowName) txt = rw.name;
+                        if (m_RsShowRowQty) {
+                            if (!txt.empty()) txt += "  ";
+                            txt += "x" + std::to_string(rw.count);
+                        }
+                        std::string priceStr;   // non-empty => image-style price pending
+                        const float displayVal = ChaosToDisplay(rw.totalChaos, divInChaos, exInChaos);
+                        if (m_RsShowRowPrice && rw.priced && ShouldShowPrice(rw.name, displayVal)) {
+                            if (rowCTex) {
+                                priceStr = FormatPriceNumberLocal(displayVal);
+                            } else {
+                                if (!txt.empty()) txt += "   ";
+                                txt += FormatPriceLocal(displayVal, m_DisplayCurrency);
+                            }
+                        }
+                        if (!txt.empty()) {
+                            if (lineStarted) ImGui::SameLine(0.0f, 4.0f);
+                            if (rw.priced) ImGui::TextUnformatted(txt.c_str());
+                            else           ImGui::TextDisabled("%s", txt.c_str());   // no price found — dimmed
+                            lineStarted = true;
+                        }
+
+                        // 3) image-style price: number + currency icon (aspect-
+                        //    corrected width, matching the header rendering)
+                        if (!priceStr.empty()) {
+                            if (lineStarted) ImGui::SameLine(0.0f, 12.0f);
+                            ImGui::TextUnformatted(priceStr.c_str());
+                            ImGui::SameLine(0.0f, 4.0f);
+                            const float ih = ImGui::GetTextLineHeight();
+                            const float iw = ih * (rowCTex->h
+                                ? static_cast<float>(rowCTex->w) / static_cast<float>(rowCTex->h) : 1.0f);
+                            ImGui::Image(rowCTex->id, ImVec2(iw, ih));
+                            lineStarted = true;
+                        }
+
+                        // Total rune weight of THIS combination (host RuneShape tab).
+                        if (m_ShowRuneshapeWeights) {
+                            if (lineStarted) ImGui::SameLine(0.0f, 10.0f);
+                            const ImVec4 wc = (rw.comboWeight > 0) ? ImVec4(0.43f, 0.92f, 0.43f, 1.0f)
+                                            : (rw.comboWeight < 0) ? ImVec4(1.0f, 0.43f, 0.43f, 1.0f)
+                                                                   : ImVec4(0.72f, 0.72f, 0.72f, 1.0f);
+                            char wbuf[16];
+                            snprintf(wbuf, sizeof(wbuf),
+                                     (rw.comboWeight > 0) ? "+%d" : "%d", rw.comboWeight);
+                            ImGui::TextColored(wc, "%s", wbuf);
+                            if (ImGui::IsItemHovered())
+                                ImGui::SetTooltip("%s", I18n::Tr("rswin_weight_tooltip"));
+                            lineStarted = true;
+                        }
+
+                        // Propagating-rune marker (0.5.4 carryover): the propagating
+                        // rune ICON(s) with a thin gold ring (replaces the old gold
+                        // dot) + the rune name(s). Purple name = rare ("valuable").
+                        if (m_RsShowRowPropRunes && rw.propagatingCount > 0 && !rw.propagatingRunes.empty()) {
+                            if (lineStarted) ImGui::SameLine(0.0f, 10.0f);
+                            ImDrawList* rdl = ImGui::GetWindowDrawList();
+                            const float  lh  = ImGui::GetTextLineHeight();
+                            const ImVec2 cp  = ImGui::GetCursorScreenPos();
+
+                            static const std::string kRsRunes = "Resources/runeshape/runes/";
+                            float px = cp.x;
+                            int   drawn = 0;
+                            // rw.propagatingRunes = "Power" / "Cold, Time" — split on ", ".
+                            for (size_t pos = 0; pos < rw.propagatingRunes.size(); ) {
+                                size_t comma = rw.propagatingRunes.find(", ", pos);
+                                std::string rn = rw.propagatingRunes.substr(
+                                    pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                                pos = (comma == std::string::npos) ? rw.propagatingRunes.size() : comma + 2;
+                                const CurrencyTex* t = rn.empty() ? nullptr : GetItemTexture(kRsRunes + rn + ".png");
+                                if (!t || !t->valid) continue;
+                                rdl->AddImage(t->id, ImVec2(px, cp.y), ImVec2(px + lh, cp.y + lh));
+                                rdl->AddCircle(ImVec2(px + lh * 0.5f, cp.y + lh * 0.5f),
+                                               lh * 0.55f, IM_COL32(255, 210, 60, 220), 0, 1.2f, ImDrawFlags_StrokeCenter);
+                                px += lh + 4.0f;
+                                ++drawn;
+                            }
+                            if (drawn == 0) {   // icons missing — legacy gold dot
+                                const float rad = lh * 0.26f;
+                                rdl->AddCircleFilled(ImVec2(cp.x + rad, cp.y + lh * 0.5f), rad,
+                                                     IM_COL32(255, 210, 60, 255));
+                                px = cp.x + rad * 2.0f;
+                            }
+                            ImGui::Dummy(ImVec2((px - cp.x) + 4.0f, lh));
+                            ImGui::SameLine(0.0f, 0.0f);
+                            const ImVec4 rcol = rw.propagatingHasRare
+                                ? ImVec4(0.80f, 0.52f, 1.0f, 1.0f)   // purple = rare / valuable
+                                : ImVec4(1.0f, 0.82f, 0.27f, 1.0f);  // gold
+                            ImGui::TextColored(rcol, "%s", rw.propagatingRunes.c_str());
+                            if (ImGui::IsItemHovered())
+                                ImGui::SetTooltip("%s", I18n::Tr("rswin_propagating_tooltip"));
+                        }
+                    }
+                    ImGui::Unindent(kSquareSz + 4.0f);
+                    if (completed) ImGui::PopStyleVar();
+                }
+
+                ImGui::Spacing();
+            }
+        }
+    }
+
+    // ========================================================================
+    // Runeshape Combinations overlay — scan + draw
+    // ========================================================================
+
+    // Rebuild m_RuneshapeRows from the open panel. Runs on the 400 ms tick.
+    // Each entry is a priced reward; geometry is intentionally NOT captured here
+    // — rects go stale within one scroll step, so DrawRuneshapeOverlay re-reads
+    // them every frame.
+    void ScanRuneshapeRows() {
+        m_RuneshapeRows.clear();
+        if (!m_ShowRuneshapePrices && !m_ShowRuneshapeWeights) return;
+
+        uintptr_t list = FindRuneshapeRowList();
+        if (!list) return;
+        // Panel-open gate: the runeshape window's own visible bit clears when the
+        // panel is closed, even though the cached subtree (and row bits) persist.
+        if (m_RuneshapeWindowAddr && !ctx()->Ui.IsVisible(m_RuneshapeWindowAddr)) return;
+        RefreshRuneshapeTexts();   // the label templates of the game language (ParseReward)
+
+        // The clip chain: the list and its ancestors up to the panel's window.
+        m_RuneshapeClipChain.clear();
+        for (uintptr_t node = list; node && m_RuneshapeClipChain.size() < 8; node = UiParent(node)) {
+            m_RuneshapeClipChain.push_back(node);
+            if (node == m_RuneshapeWindowAddr) break;
+        }
+
+        // The rewards of every resolved station (SDK), by the host's English names. A row gets
+        // a weight only when its match is UNAMBIGUOUS: one distinct weight among the rewards
+        // that share the row's name, quantity and (when countable) symbol/recipe size — the
+        // panel rows carry rune symbols, not rune ids, so composition can't be read back. A
+        // row in another game language is matched by quantity, size and its own price
+        // (NinjaRuneshape::RewardIndex::Match), which also names its English reward for the
+        // currency rule below.
+        NinjaRuneshape::RewardIndex rewards;
+        for (const auto& st : ctx()->Runeshape.Runeshapes()) {
+            for (const auto& rw : ctx()->Runeshape.Rewards(st.entityId)) {
+                if (rw.name.empty()) continue;
+                rewards.Add({ rw.name, rw.count, rw.recipeSize, rw.comboWeight, rw.priced, rw.unitChaos });
+            }
+        }
+
+        for (uintptr_t row : ctx()->Ui.GetChildren(list)) {
+            // The list holds hundreds of rows; only the materialized ones carry the
+            // row's own visible bit — the rest are parked at relY=0 and would smear
+            // across the top of the panel if priced. NOTE: when the list is long
+            // enough to scroll, rows below the fold ALSO keep their visible bit
+            // (the game clips them to the viewport at render time), so this filter
+            // alone is not enough — the draw pass clips geometrically.
+            if (!ctx()->Ui.IsVisible(row)) continue;
+
+            uintptr_t label = GetRowLabelElement(row);
+            if (!label) continue;
+            std::string text = ReadUiStringId(label);
+            int qty; std::string name;
+            if (!ParseReward(text, qty, name)) continue;
+
+            RuneshapeRow rr;
+            rr.rowAddr = row;
+            rr.labelAddr = label;
+
+            // The row's price (the host prices a localized base-type name too) and the reward it
+            // stands for among the stations' rewards: its weight and English name.
+            const PluginSDK::PriceResult price = CachedLookupPrice(name);
+            const NinjaRuneshape::RowMatch match = rewards.Empty()
+                ? NinjaRuneshape::RowMatch{}
+                : rewards.Match(name, qty, CountRowSymbols(row), price.found, price.chaos);
+
+            if (m_ShowRuneshapePrices && price.found) {
+                float total = GetDisplayValue(price, m_DisplayCurrency) * qty;
+                // The currency rule compares the English name, as the item path does.
+                if (ShouldShowPrice(match.english.empty() ? name : match.english, total)) {
+                    rr.total = total;
+                    rr.chaos = price.chaos * qty;
+                    rr.iconPath = price.iconPath;
+                }
+            }
+
+            if (m_ShowRuneshapeWeights && match.hasWeight) {
+                rr.hasWeight = true;
+                rr.weight = match.weight;
+            }
+
+            // Keep the row only when it has something to draw.
+            if (rr.total < 0.001f && !rr.hasWeight) continue;
+            m_RuneshapeRows.push_back(rr);
+        }
+    }
+
+    // Screen rects of UI elements in one batched host call; one call per element where the
+    // host does not answer the batch (it answers none ok then).
+    std::vector<PluginSDK::UiService::ScreenRect> ScreenRects(const std::vector<uintptr_t>& addrs) {
+        std::vector<PluginSDK::UiService::ScreenRect> rects = ctx()->Ui.ComputeScreenRects(addrs);
+        for (const auto& r : rects)
+            if (r.ok) return rects;
+        for (size_t i = 0; i < addrs.size(); ++i) {
+            auto& r = rects[i];
+            r.ok = ctx()->Ui.ComputeScreenRect(addrs[i], r.x, r.y, r.w, r.h);
+        }
+        return rects;
+    }
