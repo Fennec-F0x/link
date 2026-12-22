@@ -1,0 +1,32 @@
+{
+  "Atlas2": {
+    "Enable": true
+  },
+  "AutoHotKeyTrigger": {
+    "Enable": true
+  },
+  "HealthBars": {
+    "Enable": false
+  },
+  "LootValue": {
+    "Enable": true
+  },
+  "PickupHelper": {
+    "Enable": true
+  },
+  "PlayerBuffBar": {
+    "Enable": false
+  },
+  "PreloadAlert": {
+    "Enable": false
+  },
+  "Radar": {
+    "Enable": true
+  },
+  "RitualWispAlert": {
+    "Enable": false
+  },
+  "Conquerors": {
+    "Enable": true
+  }
+}
