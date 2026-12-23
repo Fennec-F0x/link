@@ -8,3 +8,9 @@ https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/Radar/Radar_5.cs
 https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/Radar/Helper_1.cs
 
 https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/StateMachine_1.cs
+
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/LootValue/ItemModHelper_1.cs
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/LootValue/LootValueCore_1.cs
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/LootValue/LootValueCore_2.cs
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/LootValue/LootValueCore_3.cs
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/LootValue/RuneshapeOverlay_1.cs
