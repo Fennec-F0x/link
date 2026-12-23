@@ -14,3 +14,16 @@ https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/LootValue/LootValueC
 https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/LootValue/LootValueCore_2.cs
 https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/LootValue/LootValueCore_3.cs
 https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/LootValue/RuneshapeOverlay_1.cs
+
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginAbi_1.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginAbi_2.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginAbi_3.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginAbi_3.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginInfoWindow_1.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginSDK_1.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginSDK_2.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginSDK_3.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginSDK_4.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginSDK_5.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginSDK_6.h
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/plugin_sdk/PluginUi_1.h
