@@ -5,4 +5,6 @@ https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/Radar/Radar_2.cs
 https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/Radar/Radar_3.cs
 https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/Radar/Radar_4.cs
 https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/Radar/Radar_5.cs
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/Radar/Helper_1.cs
 
+https://github.com/Fennec-F0x/link/blob/main/runeseeker/Cut/StateMachine_1.cs
