@@ -34,7 +34,8 @@
         private IntPtr chargesLabelAddr;
         private long nextChargesScanTick;
         private int initialMaxCharges;
-
+        private Vector2 cachedDetonatorPos;
+        private readonly Dictionary<uint, Vector2> seenDetonatorsById = new();
         private bool forceRebuild;
         private string SettingPathname => Path.Join(this.DllDirectory, "config", "settings.txt");
 
@@ -72,6 +73,8 @@
             this.placed.Clear();
             this.placedCoords.Clear();
             this.knownPlaced.Clear();
+            this.seenDetonatorsById.Clear();
+            this.cachedDetonatorPos = Vector2.Zero;
             this.chargesLabelAddr = IntPtr.Zero;
             this.nextChargesScanTick = 0;
             this.initialMaxCharges = 0;
@@ -84,9 +87,9 @@
             if (id >= 0x40000000 || e.Path == PolePath) return;
             if (!e.TryGetComponent<Render>(out var render)) return;
             var pos = new Vector2(render.GridPosition.X, render.GridPosition.Y);
-            if (e.Path == DetonatorPath) { this.detonatorPos = pos; this.hasDetonator = true; return; }
+            if (e.Path == DetonatorPath) { this.seenDetonatorsById[id] = pos; this.detonatorPos = pos; this.hasDetonator = true; return; }
             if (e.Path == ExplosivePath) { this.placed.Add((id, pos)); return; }
-            if (e.Path != RemnantPath || !this.socketReader.TryRead(e, out var st) || st.ActivatedState >= 5) return;
+            if (e.Path != RemnantPath || !this.socketReader.TryRead(e, out var st) || st.ActivatedState is 0 or >= 5) return;
             float bestVal = 0f, carry = 0f;
             foreach (var r in this.catalog.Recipes)
             {
@@ -126,16 +129,29 @@
             }
             this.nodes.Add(new ExpeditionNode(
                 id, pos, bestVal, carry,
-                !st.IsRerolled,
-                false, st.Sockets, st.AnchorRuneIdx, st.AnchorSlot, st.LockedRuneNames));
+                this.Settings.ConsiderRerolls && !st.IsRerolled,
+                false, st.Sockets, st.AnchorRuneIdx, st.AnchorSlot, st.LockedRuneNames,
+                this.ScoreReward(bestVal)));
+        }
+
+        private double GetCurrencyUnitChaos()
+        {
+            if (this.prices == null) return 1.0;
+            return this.Settings.DisplayCurrency switch
+            {
+                0 => this.prices.TryGetChaosPrice("Divine Orb", out var d) ? d : 100.0,
+                2 => this.prices.TryGetChaosPrice("Exalted Orb", out var e) ? e : 1.0,
+                _ => 1.0,
+            };
         }
 
         private float ScoreReward(float chaos)
         {
             if (this.Settings.PlannerMode != 2) return chaos;
+            double unit = this.GetCurrencyUnitChaos();
             float w = 0f;
             foreach (var tier in this.Settings.RewardTiers)
-                if (chaos >= tier.MinChaos && tier.Weight > w) w = tier.Weight;
+                if (chaos >= tier.MinChaos * unit && tier.Weight > w) w = tier.Weight;
             return w;
         }
 
@@ -159,6 +175,8 @@
                 hc.Add((int)MathF.Round(p.X));
                 hc.Add((int)MathF.Round(p.Y));
             }
+            hc.Add(this.Settings.PlannerMode);
+            hc.Add(this.initialMaxCharges);
             return hc.ToHashCode();
         }
 
@@ -191,6 +209,7 @@
             var visited = new HashSet<IntPtr>();
             var q = new Queue<IntPtr>();
             q.Enqueue(root);
+            var foundHud = new List<(float X, IntPtr Addr, int Val)>();
             while (q.Count > 0 && visited.Count < 8000)
             {
                 var cur = q.Dequeue();
@@ -205,10 +224,9 @@
                     if (el != null)
                     {
                         var pos = (Vector2)GameHelper.Plugin.PluginUiElementReflection.UiElementPositionProperty!.GetValue(el)!;
-                        if (pos.X >= disp.X * 0.62f && pos.Y >= disp.Y * 0.78f)
+                        if (pos.X >= disp.X * 0.45f && pos.Y >= disp.Y * 0.78f)
                         {
-                            this.chargesLabelAddr = cur;
-                            return val;
+                            foundHud.Add((pos.X, cur, val));
                         }
                     }
                 }
@@ -217,7 +235,16 @@
                 foreach (var c in kids)
                     if (c != IntPtr.Zero) q.Enqueue(c);
             }
-            return -1;
+            if (foundHud.Count == 0) return -1;
+            foundHud.Sort(static (a, b) => a.X.CompareTo(b.X));
+            var orderedIds = new List<uint>(this.seenDetonatorsById.Keys);
+            orderedIds.Sort();
+            int detIdx = orderedIds.FindIndex(k =>
+                Vector2.DistanceSquared(this.seenDetonatorsById[k], this.detonatorPos) <= 10000f);
+            var pick = foundHud[Math.Clamp(detIdx < 0 ? 0 : detIdx, 0, foundHud.Count - 1)];
+            this.chargesLabelAddr = pick.Addr;
+            return pick.Val;
+
         }
 
 
@@ -249,14 +276,25 @@
                 this.knownPlaced[item.Id] = item.Pos;
 
             int remCharges = this.ReadRemainingCharges(maxK);
-
             int placedNow = -1;
+            if (this.hasDetonator && Vector2.DistanceSquared(this.detonatorPos, this.cachedDetonatorPos) > 10000f)
+            {
+                this.cachedDetonatorPos = this.detonatorPos;
+                this.chargesLabelAddr = IntPtr.Zero;
+                this.nextChargesScanTick = 0;
+                this.initialMaxCharges = 0;
+                this.knownPlaced.Clear();
+            }
+
             if (remCharges >= 0)
             {
-                int total = Math.Max(maxK, Math.Max(this.initialMaxCharges, remCharges));
-                this.initialMaxCharges = total;
-                placedNow = Math.Max(0, total - remCharges);
+                if (remCharges > this.initialMaxCharges)
+                    this.initialMaxCharges = remCharges;
+                placedNow = Math.Max(0, this.initialMaxCharges - remCharges);
             }
+
+
+            int effectiveMaxK = this.initialMaxCharges > 0 ? this.initialMaxCharges : maxK;
 
             var sortedIds = new List<uint>(this.knownPlaced.Keys);
             sortedIds.Sort();
@@ -275,13 +313,13 @@
                 this.placedCoords.Add(this.knownPlaced[pid]);
             int sig = this.ComputeNodesSignature();
             bool sigChanged = sig != this.lastNodesSig;
-            if (isLogbook && this.hasDetonator && !this.Settings.PauseAutoRebuild && (this.forceRebuild || sigChanged))
+            if ((isLogbook || this.hasDetonator) && !this.Settings.PauseAutoRebuild && (this.forceRebuild || sigChanged))
             {
                 this.lastNodesSig = sig;
                 this.forceRebuild = false;
                 this.planner.Solve(
                     this.detonatorPos, this.nodes, this.placedCoords,
-                    maxK, rangeL, radiusR * 0.95f, grid, bpr, this.Settings, dupRunic);
+                    effectiveMaxK, rangeL, radiusR * 0.95f, grid, bpr, this.Settings, dupRunic);
             }
         }
 
@@ -327,7 +365,7 @@
                 radiusR,
                 dupRunic);
             ImGui.Begin("RuneseekerOverlay", ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
-            ImGui.Text($"Mode {this.Settings.PlannerMode} | {this.placedCoords.Count}/{maxK} | Path {this.planner.ActivePath.Count} | Score {this.planner.LastNetScore:F1} | Div {this.planner.LastDiverge}");
+            ImGui.Text($"Mode {this.Settings.PlannerMode} | {this.placedCoords.Count}/{(this.initialMaxCharges > 0 ? this.initialMaxCharges : maxK)} | Path {this.planner.ActivePath.Count} | Score {this.planner.LastNetScore:F1} | Div {this.planner.LastDiverge}");
             ImGui.SameLine();
             if (ImGui.SmallButton("Rebuild")) this.forceRebuild = true;
             ImGui.SameLine();
@@ -678,7 +716,16 @@
 
         public override void DrawSettings()
         {
-            ImGui.SliderInt("Planner mode (1=Value, 2=Runes)", ref this.Settings.PlannerMode, 1, 2);
+            if (ImGui.SliderInt("Planner mode (1=Value, 2=Runes)", ref this.Settings.PlannerMode, 1, 2))
+                this.SaveSettings();
+
+            bool considerRerolls = this.Settings.ConsiderRerolls;
+            if (ImGui.Checkbox("Consider rerolls", ref considerRerolls))
+            {
+                this.Settings.ConsiderRerolls = considerRerolls;
+                this.SaveSettings();
+            }
+
             if (ImGui.Combo("Display currency", ref this.Settings.DisplayCurrency, CurrencyLabels, CurrencyLabels.Length))
             {
                 this.SaveSettings();
@@ -727,7 +774,7 @@
                     var tier = this.Settings.RewardTiers[i];
                     float minC = tier.MinChaos, weight = tier.Weight;
                     ImGui.SetNextItemWidth(90f);
-                    bool ch = ImGui.InputFloat($"Min chaos##tc_{i}", ref minC, 0f, 0f, "%.0f");
+                    bool ch = ImGui.InputFloat($"Min value##tc_{i}", ref minC, 0f, 0f, "%.1f");
                     ImGui.SameLine();
                     ImGui.SetNextItemWidth(90f);
                     ch |= ImGui.InputFloat($"Weight##tw_{i}", ref weight, 0f, 0f, "%.2f");
@@ -756,6 +803,29 @@
                 foreach (var n in this.nodes)
                     minDetDist = MathF.Min(minDetDist, Vector2.Distance(this.detonatorPos, n.GridPos));
                 ImGui.Text($"MinDetDist={minDetDist:F1} | ActivePath={this.planner.ActivePath.Count}");
+                float maxStep = 0f;
+                int blockedSteps = 0;
+                var walkArea = Core.States.InGameStateObject.CurrentAreaInstance;
+                var wGrid = walkArea.GridWalkableData;
+                int wBpr = walkArea.TerrainMetadata.BytesPerRow;
+                for (int i = 0; i < this.planner.ActivePath.Count; i++)
+                {
+                    var p = this.planner.ActivePath[i];
+                    var prevP = i == 0 ? this.detonatorPos : this.planner.ActivePath[i - 1];
+                    maxStep = MathF.Max(maxStep, Vector2.Distance(prevP, p));
+                    int gx = (int)p.X, gy = (int)p.Y;
+                    int byteIdx = (gy * wBpr) + (gx >> 1);
+                    if (gx < 0 || gy < 0 || wBpr <= 0 || (uint)byteIdx >= (uint)wGrid.Length)
+                    {
+                        blockedSteps++;
+                    }
+                    else
+                    {
+                        int nibble = (gx & 1) == 0 ? (wGrid[byteIdx] & 0xF) : (wGrid[byteIdx] >> 4);
+                        if (nibble == 0) blockedSteps++;
+                    }
+                }
+                ImGui.Text($"MaxStep={maxStep:F1} | Blocked={blockedSteps}");
                 if (ImGui.SmallButton("Save snapshot"))
                 {
                     var sb = new System.Text.StringBuilder();
