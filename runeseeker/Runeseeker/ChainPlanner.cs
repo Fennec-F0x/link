@@ -15,7 +15,8 @@
         int AnchorRuneIdx = -1,
         int AnchorSlot = -1,
         string[]? LockedRuneNames = null,
-        float PlanScore = -1f);
+        float PlanScore = -1f,
+        ulong CarryRunesMask = 0);
 
 
     public readonly record struct BlastCandidate(Vector2 GridPos, ulong CoverMask);
@@ -151,9 +152,11 @@
             public int CandIdx;
             public int Step;
             public ulong UsedMask;
+            public ulong CollectedRunesMask;
             public float CarryWeight;
             public float Score;
         }
+
 
         private readonly List<BeamNode> pool = new(2048);
         private readonly List<int> curLayer = new(256);
@@ -174,65 +177,58 @@
             return firstDiff <= m ? m - firstDiff + 1 : 0;
         }
         private static void EvalStep(
-            ulong freshMask,
-            IReadOnlyList<ExpeditionNode> nodes,
-            float carryBefore,
-            int remSteps,
-            RuneseekerSettings cfg,
-            bool duplicatedRunic,
-            out float gain,
-            out float addedCarry)
+            ulong freshMask, IReadOnlyList<ExpeditionNode> nodes,
+            ulong seenRunes, float carryBefore, int remSteps, int maxSteps,
+            RuneseekerSettings cfg, IReadOnlyList<float> runeW,
+            out float gain, out float addedCarry, out ulong nextRunes)
         {
-            gain = 0f;
-            addedCarry = 0f;
-            float runicMul = duplicatedRunic ? cfg.DuplicatedRunicMultiplier : 1f;
+            gain = 0f; addedCarry = 0f; nextRunes = seenRunes;
             for (int i = 0; freshMask != 0 && i < nodes.Count; i++)
             {
                 if ((freshMask & (1UL << i)) == 0) continue;
-                var node = nodes[i];
-                gain += node.PlanScore >= 0f ? node.PlanScore : node.ValueScore;
-                if (cfg.PlannerMode == 2)
-                {
-                    float rerollBonus = node.CanReroll
-                        ? MathF.Max(0f, cfg.RerollExpectedValue - node.CarryRuneWeight)
-                        : 0f;
-                    float tailFactor = 1f + (remSteps * cfg.EarlyStepMultiplier);
-                    gain += (carryBefore * runicMul) + (node.CarryRuneWeight * tailFactor) + rerollBonus;
-                    addedCarry += node.CarryRuneWeight;
-                }
+                var n = nodes[i];
+                gain += cfg.PlannerMode != 2 ? n.ValueScore : (cfg.IncludeRewardTiers && n.PlanScore >= 0f ? n.PlanScore : 0f);
+                if (cfg.PlannerMode != 2) continue;
+                int waves = (cfg.Mode2Strategy == 1 && cfg.IgnoreWavesInUniqueMode) ? 1 : Math.Max(1, n.Sockets - 1);
+                ulong newBits = n.CarryRunesMask & ~nextRunes;
+                nextRunes |= newBits;
+                float freshW = 0f;
+                for (int b = 0; newBits != 0 && b < 64; b++)
+                    if ((newBits & (1UL << b)) != 0)
+                    {
+                        float rw = b < runeW.Count ? runeW[b] : 0f;
+                        freshW += cfg.Mode2Strategy == 1 ? (rw > 0f ? 1f : 0f) : rw;
+                    }
+                float reroll = cfg.ConsiderRerolls && n.CanReroll
+                    ? MathF.Max(0f, cfg.RerollExpectedValue - freshW) * (remSteps / (float)Math.Max(1, maxSteps))
+                    : 0f;
+                gain += (carryBefore * waves) + reroll;
+                addedCarry += freshW;
             }
         }
+
 
         public void Solve(
             Vector2 detonator, IReadOnlyList<ExpeditionNode> nodes, IReadOnlyList<Vector2> placed,
             int maxCharges, float placeRange, float blastRadius, byte[] grid, int bpr,
-            RuneseekerSettings cfg, bool duplicatedRunic)
+            RuneseekerSettings cfg, bool duplicatedRunic, IReadOnlyList<float>? runeWeights = null)
         {
             this.activePath.Clear();
             this.BuildCandidates(nodes, blastRadius, grid, bpr);
             float rSq = blastRadius * blastRadius;
             float stepLen = placeRange * 0.96f;
-            void AddFanSteps(Vector2 origin, Vector2 target)
+            void AddFanSteps(Vector2 startPos, Vector2 goalPos)
             {
-                var diff = target - origin;
-                float dist = diff.Length();
-                if (dist <= placeRange) return;
-                float baseAng = MathF.Atan2(diff.Y, diff.X);
-                int added = 0;
-                for (int k = 0; k <= 6 && added < 2; k++)
-                {
-                    float off = k * 0.26f;
-                    for (int s = 0; s < (k == 0 ? 1 : 2) && added < 2; s++)
+                var delta = goalPos - startPos;
+                if (delta.Length() <= placeRange) return;
+                float theta = MathF.Atan2(delta.Y, delta.X);
+                for (int layer = 0, count = 0; layer <= 8 && count < 4; layer++)
+                    foreach (float flip in layer == 0 ? [0f] : new[] { 1f, -1f })
                     {
-                        float ang = baseAng + (s == 0 ? off : -off);
-                        var pt = origin + (new Vector2(MathF.Cos(ang), MathF.Sin(ang)) * stepLen);
-                        if (!this.IsWalkable((int)MathF.Round(pt.X), (int)MathF.Round(pt.Y), grid, bpr)) continue;
-                        bool dup = false;
-                        for (int e = 0; e < this.candidates.Count; e++)
-                            if (Vector2.DistanceSquared(this.candidates[e].GridPos, pt) < 324f) { dup = true; break; }
-                        if (!dup) { this.candidates.Add(new BlastCandidate(pt, BuildCoverMask(pt, nodes, rSq))); added++; }
+                        var nextPt = startPos + (new Vector2(MathF.Cos(theta + (flip * layer * 0.24f)), MathF.Sin(theta + (flip * layer * 0.24f))) * stepLen);
+                        if (count < 4 && this.IsWalkable((int)MathF.Round(nextPt.X), (int)MathF.Round(nextPt.Y), grid, bpr) && this.CheckLine(startPos, nextPt, grid, bpr) && !this.candidates.Exists(item => Vector2.DistanceSquared(item.GridPos, nextPt) < 324f))
+                        { this.candidates.Add(new BlastCandidate(nextPt, BuildCoverMask(nextPt, nodes, rSq))); count++; }
                     }
-                }
             }
 
             if (maxCharges <= 0 || this.candidates.Count == 0) return;
@@ -249,10 +245,11 @@
                 this.candidates.Add(new BlastCandidate(pPos, pMask));
                 var prev = this.pool[seedIdx];
                 ulong fresh = pMask & ~prev.UsedMask;
-                EvalStep(fresh, nodes, prev.CarryWeight, maxCharges - (p + 1), cfg, duplicatedRunic, out var g, out var ac);
+                EvalStep(fresh, nodes, prev.CollectedRunesMask, prev.CarryWeight, maxCharges - (p + 1), maxCharges, cfg, runeWeights ?? Array.Empty<float>(), out var g, out var ac, out var nextRunes);
                 int nextIdx = this.pool.Count;
                 this.pool.Add(new BeamNode
                 {
+                    CollectedRunesMask = nextRunes,
                     ParentIdx = seedIdx,
                     CandIdx = candIdx,
                     Step = p + 1,
@@ -282,10 +279,10 @@
                     {
                         ulong fresh = this.candidates[c].CoverMask & ~parent.UsedMask;
                         bool isBridge = this.candidates[c].CoverMask == 0;
-                        if ((!isBridge && fresh == 0) || Vector2.DistanceSquared(from, this.candidates[c].GridPos) > lSq) continue;
-                        EvalStep(fresh, nodes, parent.CarryWeight, maxCharges - step, cfg, duplicatedRunic, out var g, out var ac);
+                        if ((!isBridge && fresh == 0) || Vector2.DistanceSquared(from, this.candidates[c].GridPos) > lSq || !this.CheckLine(from, this.candidates[c].GridPos, grid, bpr)) continue;
+                        EvalStep(fresh, nodes, parent.CollectedRunesMask, parent.CarryWeight, maxCharges - step, maxCharges, cfg, runeWeights ?? Array.Empty<float>(), out var g, out var ac, out var nextRunes);
                         this.nextLayer.Add(this.pool.Count);
-                        this.pool.Add(new BeamNode { ParentIdx = pIdx, CandIdx = c, Step = step, UsedMask = parent.UsedMask | fresh, CarryWeight = parent.CarryWeight + ac, Score = parent.Score + g });
+                        this.pool.Add(new BeamNode { ParentIdx = pIdx, CandIdx = c, Step = step, UsedMask = parent.UsedMask | fresh, CollectedRunesMask = nextRunes, CarryWeight = parent.CarryWeight + ac, Score = parent.Score + g });
                     }
                 }
                 if (this.nextLayer.Count == 0) break;
@@ -326,7 +323,7 @@
             for (int i = 1; i < this.pool.Count; i++)
             {
                 int div = this.DivergeCount(i, placed, tolSq);
-                float net = this.pool[i].Score - (cfg.ChangePenalty * div);
+                float net = this.pool[i].Score - (cfg.FullRebuildNoPenalty ? 0f : cfg.ChangePenalty * div);
                 if (net > bestNet) { bestNet = net; bestIdx = i; bestDiv = div; }
             }
             this.LastNetScore = bestIdx > 0 ? bestNet : 0f;
@@ -337,7 +334,7 @@
             for (int i = fixedCount; i + 1 < this.activePath.Count;)
             {
                 var prev = i == 0 ? detonator : this.activePath[i - 1];
-                if (Vector2.DistanceSquared(prev, this.activePath[i + 1]) > lSq) { i++; continue; }
+                if (Vector2.DistanceSquared(prev, this.activePath[i + 1]) > lSq || !this.CheckLine(prev, this.activePath[i + 1], grid, bpr)) { i++; continue; }
                 ulong others = 0;
                 for (int j = 0; j < this.activePath.Count; j++)
                     if (j != i) others |= BuildCoverMask(this.activePath[j], nodes, rSq);

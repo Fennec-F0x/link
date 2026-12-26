@@ -1,4 +1,4 @@
-﻿namespace Runeseeker
+namespace Runeseeker
 {
     using GameHelper;
     using GameHelper.Plugin;
@@ -11,6 +11,7 @@
     using System.IO;
     using System.Numerics;
     using System.Runtime.InteropServices;
+    using System.Security.Cryptography;
 
     public sealed class Runeseeker : PCore<RuneseekerSettings>
     {
@@ -91,6 +92,7 @@
             if (e.Path == ExplosivePath) { this.placed.Add((id, pos)); return; }
             if (e.Path != RemnantPath || !this.socketReader.TryRead(e, out var st) || st.ActivatedState is 0 or >= 5) return;
             float bestVal = 0f, carry = 0f;
+            ulong carryMask = 0;
             foreach (var r in this.catalog.Recipes)
             {
                 if (!RecipeCatalog.Matches(r, areaLevel, st.Sockets, st.AnchorRuneIdx, st.AnchorSlot)) continue;
@@ -115,15 +117,12 @@
                     if (!sameRunes) continue;
                 }
 
-                float rCarry = 0f;
-                for (int s = 0; s < r.RuneIndices.Length; s++)
-                {
-                    if ((st.CarrySlotsMask & (1 << s)) == 0) continue;
-                    int rIdx = r.RuneIndices[s];
-                    if ((uint)rIdx < (uint)this.catalog.RuneWeightsByIndex.Length)
-                        rCarry += this.catalog.RuneWeightsByIndex[rIdx];
-                }
-                if (rCarry > carry) carry = rCarry;
+                float sumW = 0f;
+                ulong slotBits = 0;
+                for (int idx = 0; idx < r.RuneIndices.Length; idx++)
+                    if ((st.CarrySlotsMask & (1 << idx)) != 0 && (uint)r.RuneIndices[idx] < (uint)this.catalog.RuneWeightsByIndex.Length)
+                    { sumW += this.catalog.RuneWeightsByIndex[r.RuneIndices[idx]]; slotBits |= 1UL << r.RuneIndices[idx]; }
+                if (sumW > carry) { carry = sumW; carryMask = slotBits; }
                 if (this.prices != null && this.prices.TryGetChaosPrice(r.RewardName, out var chaos) && chaos >= this.GetMinThresholdChaos())
                     bestVal = MathF.Max(bestVal, (float)chaos);
             }
@@ -131,8 +130,8 @@
                 id, pos, bestVal, carry,
                 this.Settings.ConsiderRerolls && !st.IsRerolled,
                 false, st.Sockets, st.AnchorRuneIdx, st.AnchorSlot, st.LockedRuneNames,
-                this.ScoreReward(bestVal)));
-        }
+                this.ScoreReward(bestVal), carryMask));
+       }
 
         private double GetCurrencyUnitChaos()
         {
@@ -177,6 +176,12 @@
             }
             hc.Add(this.Settings.PlannerMode);
             hc.Add(this.initialMaxCharges);
+            hc.Add(this.Settings.ConsiderRerolls);
+            hc.Add(this.Settings.Mode2Strategy);
+            hc.Add(this.Settings.IncludeRewardTiers);
+            hc.Add(this.Settings.FullRebuildNoPenalty);
+            hc.Add(this.Settings.IgnoreWavesInUniqueMode);
+            hc.Add(this.Settings.RerollExpectedValue);
             return hc.ToHashCode();
         }
 
@@ -319,7 +324,8 @@
                 this.forceRebuild = false;
                 this.planner.Solve(
                     this.detonatorPos, this.nodes, this.placedCoords,
-                    effectiveMaxK, rangeL, radiusR * 0.95f, grid, bpr, this.Settings, dupRunic);
+                    effectiveMaxK, rangeL, radiusR * 0.95f, grid, bpr,
+                    this.Settings, dupRunic, this.catalog.RuneWeightsByIndex);
             }
         }
 
@@ -365,7 +371,13 @@
                 radiusR,
                 dupRunic);
             ImGui.Begin("RuneseekerOverlay", ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoTitleBar);
-            ImGui.Text($"Mode {this.Settings.PlannerMode} | {this.placedCoords.Count}/{(this.initialMaxCharges > 0 ? this.initialMaxCharges : maxK)} | Path {this.planner.ActivePath.Count} | Score {this.planner.LastNetScore:F1} | Div {this.planner.LastDiverge}");
+            ulong pathRunes = 0;
+            for (int i = 0; i < this.planner.ActivePath.Count; i++)
+                foreach (var n in this.nodes)
+                    if (Vector2.DistanceSquared(this.planner.ActivePath[i], n.GridPos) <= radiusR * radiusR)
+                        pathRunes |= n.CarryRunesMask;
+            int uniqueRunes = System.Numerics.BitOperations.PopCount(pathRunes);
+            ImGui.Text($"Mode {this.Settings.PlannerMode} | {this.placedCoords.Count}/{(this.initialMaxCharges > 0 ? this.initialMaxCharges : maxK)} | Path {this.planner.ActivePath.Count} | Runes {uniqueRunes} | Score {this.planner.LastNetScore:F1} | Div {this.planner.LastDiverge}");
             ImGui.SameLine();
             if (ImGui.SmallButton("Rebuild")) this.forceRebuild = true;
             ImGui.SameLine();
@@ -378,7 +390,70 @@
                 this.DrawMapMarkers(largeMap, pGrid, radiusR);
                 this.DrawRecipesWindow(area.CurrentAreaLevel);
             }
+
+            if (this.Settings.ShowSummaryWindow)
+                this.DrawSummaryWindow(radiusR);
+
         }
+
+        private void DrawSummaryWindow(float radiusR)
+        {
+            if (!ImGui.Begin("Runeseeker Summary", ref this.Settings.ShowSummaryWindow))
+            {
+                ImGui.End();
+                return;
+            }
+            if (ImGui.CollapsingHeader("Active rules"))
+            {
+                ImGui.Text($"Mode={this.Settings.PlannerMode} | Strat={this.Settings.Mode2Strategy} | Tiers={this.Settings.IncludeRewardTiers} | FullRebuild={this.Settings.FullRebuildNoPenalty}");
+                ImGui.Text($"IgnoreWaves={this.Settings.IgnoreWavesInUniqueMode} | Rerolls={this.Settings.ConsiderRerolls} | Thr={this.Settings.RerollExpectedValue:F2} | MinFinal={this.Settings.MinFinalSockets}");
+            }
+            if (ImGui.CollapsingHeader($"Remnants ({this.nodes.Count})"))
+            {
+                foreach (var n in this.nodes)
+                {
+                    int waves = Math.Max(1, n.Sockets - 1);
+                    if (ImGui.TreeNode($"#{n.EntityId} | S={n.Sockets} (W={waves}) | CarryW={n.CarryRuneWeight:F1} | Plan={n.PlanScore:F1} | {(n.LockedRuneNames != null ? "locked" : "raw")}##sum_{n.EntityId}"))
+                    {
+                        ImGui.Text($"Price={this.FormatRoundedPrice(n.ValueScore)} | CanReroll={n.CanReroll} | Mask=0x{n.CarryRunesMask:X}");
+                        for (int b = 0; b < 64 && b < this.catalog.RuneWeightsByIndex.Length; b++)
+                            if ((n.CarryRunesMask & (1UL << b)) != 0)
+                                ImGui.Text($"  rune#{b}: w={this.catalog.RuneWeightsByIndex[b]:F2}");
+                        ImGui.TreePop();
+                    }
+                }
+            }
+            if (ImGui.CollapsingHeader($"Chain steps ({this.planner.ActivePath.Count})"))
+            {
+                ulong seen = 0;
+                float rSq = radiusR * radiusR;
+                for (int i = 0; i < this.planner.ActivePath.Count; i++)
+                {
+                    var hitIds = new List<uint>();
+                    ulong stepNew = 0;
+                    ulong stepDup = 0;
+                    foreach (var n in this.nodes)
+                    {
+                        if (Vector2.DistanceSquared(this.planner.ActivePath[i], n.GridPos) > rSq) continue;
+                        hitIds.Add(n.EntityId);
+                        stepNew |= n.CarryRunesMask & ~seen;
+                        stepDup |= n.CarryRunesMask & seen;
+                    }
+                    seen |= stepNew;
+                    string ids = hitIds.Count > 0 ? string.Join(",", hitIds.ConvertAll(id => $"#{id}")) : "empty";
+                    int newCnt = System.Numerics.BitOperations.PopCount(stepNew);
+                    int dupCnt = System.Numerics.BitOperations.PopCount(stepDup);
+                    if (ImGui.TreeNode($"Step {i + 1}: {ids} | +{newCnt} new | {dupCnt} dup##step_{i}"))
+                    {
+                        ImGui.Text($"NewMask=0x{stepNew:X} | DupMask=0x{stepDup:X} | TotalUnique={System.Numerics.BitOperations.PopCount(seen)}");
+                        ImGui.TreePop();
+                    }
+                }
+            }
+            ImGui.End();
+        }
+
+
         private void DrawMapMarkers(dynamic largeMap, Vector2 pGrid, float radiusR)
         {
             var dl = ImGui.GetBackgroundDrawList();
@@ -428,21 +503,47 @@
                 prev = cur;
             }
 
-            if (this.Settings.PlannerMode == 2)
+            if (this.Settings.PlannerMode == 2 && this.Settings.ConsiderRerolls)
             {
-                float avgW = 0f;
-                int wCount = this.catalog.RuneWeightsByIndex.Length;
-                for (int w = 0; w < wCount; w++) avgW += this.catalog.RuneWeightsByIndex[w];
-                if (wCount > 0) avgW /= wCount;
+                int lastStep = this.planner.ActivePath.Count - 1;
+                ulong seen = 0;
+                var midFresh = new Dictionary<uint, float>();
+                var midSet = new HashSet<uint>();
+                var lastSet = new HashSet<uint>();
+                for (int i = 0; i <= lastStep; i++)
+                {
+                    foreach (var n in this.nodes)
+                    {
+                        if (Vector2.DistanceSquared(this.planner.ActivePath[i], n.GridPos) > rSq) continue;
+                        if (i == lastStep) { lastSet.Add(n.EntityId); continue; }
+                        if (!midSet.Add(n.EntityId)) continue;
+                        ulong nb = n.CarryRunesMask & ~seen;
+                        seen |= nb;
+                        float fw = 0f;
+                        for (int b = 0; nb != 0 && b < 64; b++)
+                            if ((nb & (1UL << b)) != 0 && b < this.catalog.RuneWeightsByIndex.Length)
+                                fw += this.catalog.RuneWeightsByIndex[b];
+                        midFresh[n.EntityId] = fw;
+                    }
+                }
                 foreach (var n in this.nodes)
                 {
-                    if (!n.CanReroll || n.CarryRuneWeight >= avgW * 1.5f) continue;
-                    bool onPath = false;
-                    for (int i = 0; i < this.planner.ActivePath.Count; i++)
-                        if (Vector2.DistanceSquared(this.planner.ActivePath[i], n.GridPos) <= rSq) { onPath = true; break; }
-                    if (!onPath) continue;
+                    if (!n.CanReroll) continue;
                     var sp = ToScreen(n.GridPos);
-                    dl.AddText(new Vector2(sp.X + 8f, sp.Y - 22f), 0xFF00D7FFu, "[REROLL]");
+                    if (midSet.Contains(n.EntityId) && midFresh[n.EntityId] < this.Settings.RerollExpectedValue)
+                        dl.AddText(new Vector2(sp.X + 8f, sp.Y - 22f), 0xFF00D7FFu, "[REROLL]");
+                    else if (!midSet.Contains(n.EntityId) && lastSet.Contains(n.EntityId) && this.Settings.MinFinalSockets > 0 && n.Sockets < this.Settings.MinFinalSockets)
+                        dl.AddText(new Vector2(sp.X + 8f, sp.Y - 22f), 0xFF00D7FFu, "[REROLL]");
+                    else if (!midSet.Contains(n.EntityId) && !lastSet.Contains(n.EntityId))
+                    {
+                        ulong nb = n.CarryRunesMask & ~seen;
+                        float fw = 0f;
+                        for (int b = 0; nb != 0 && b < 64; b++)
+                            if ((nb & (1UL << b)) != 0 && b < this.catalog.RuneWeightsByIndex.Length)
+                                fw += this.catalog.RuneWeightsByIndex[b];
+                        if (fw < this.Settings.RerollExpectedValue)
+                            dl.AddText(new Vector2(sp.X + 8f, sp.Y - 22f), 0xAA88D7FFu, "[REROLL?]");
+                    }
                 }
             }
 
@@ -710,284 +811,3 @@
             ImGui.End();
         }
 
-
-
-
-
-        public override void DrawSettings()
-        {
-            if (ImGui.SliderInt("Planner mode (1=Value, 2=Runes)", ref this.Settings.PlannerMode, 1, 2))
-                this.SaveSettings();
-
-            bool considerRerolls = this.Settings.ConsiderRerolls;
-            if (ImGui.Checkbox("Consider rerolls", ref considerRerolls))
-            {
-                this.Settings.ConsiderRerolls = considerRerolls;
-                this.SaveSettings();
-            }
-
-            if (ImGui.Combo("Display currency", ref this.Settings.DisplayCurrency, CurrencyLabels, CurrencyLabels.Length))
-            {
-                this.SaveSettings();
-            }
-            float minVal = this.Settings.DisplayCurrency == 0 ? 0.1f : 1f;
-            string fmt = this.Settings.DisplayCurrency == 0 ? "%.2f" : (this.Settings.DisplayCurrency == 1 ? "%.1f" : "%.0f");
-            if (ImGui.InputFloat("Min reward", ref this.Settings.MinRewardPriceChaos, 0f, 0f, fmt))
-            {
-                this.Settings.MinRewardPriceChaos = Math.Clamp(this.Settings.MinRewardPriceChaos, minVal, 50f);
-                this.SaveSettings();
-            }
-            ImGui.InputFloat("Change penalty", ref this.Settings.ChangePenalty);
-            ImGui.InputFloat("Snap tolerance", ref this.Settings.SnapTolerance);
-            ImGui.InputInt("Radius statId", ref this.Settings.RadiusStatId);
-            ImGui.InputInt("Placement statId", ref this.Settings.PlacementRangeStatId);
-            ImGui.InputInt("Charges statId", ref this.Settings.ChargesStatId);
-            ImGui.InputInt("Duplicated runic statId", ref this.Settings.DuplicatedRunicMonstersStatId);
-            if (ImGui.CollapsingHeader("Rune weights (Mode 2)"))
-            {
-                for (int cat = 0; cat < 2; cat++)
-                {
-                    string catTitle = cat == 0 ? "Base runes (0..22)" : "Rare runes (23+)";
-                    if (!ImGui.TreeNode(catTitle)) continue;
-                    foreach (var (idx, name) in this.catalog.RuneNames)
-                    {
-                        bool isRare = idx >= 23;
-                        if ((cat == 1) != isRare) continue;
-                        float w = idx < this.catalog.RuneWeightsByIndex.Length
-                            ? this.catalog.RuneWeightsByIndex[idx]
-                            : 0f;
-                        ImGui.SetNextItemWidth(90f);
-                        if (ImGui.InputFloat($"{name}##rw_{idx}", ref w, 0f, 0f, "%.2f"))
-                        {
-                            this.Settings.RuneWeightsByName[name] = w;
-                            this.SaveSettings();
-                        }
-                    }
-                    ImGui.TreePop();
-                }
-            }
-
-            if (ImGui.CollapsingHeader("Reward tiers (Mode 2)"))
-            {
-                for (int i = 0; i < this.Settings.RewardTiers.Count; i++)
-                {
-                    var tier = this.Settings.RewardTiers[i];
-                    float minC = tier.MinChaos, weight = tier.Weight;
-                    ImGui.SetNextItemWidth(90f);
-                    bool ch = ImGui.InputFloat($"Min value##tc_{i}", ref minC, 0f, 0f, "%.1f");
-                    ImGui.SameLine();
-                    ImGui.SetNextItemWidth(90f);
-                    ch |= ImGui.InputFloat($"Weight##tw_{i}", ref weight, 0f, 0f, "%.2f");
-                    if (ch) { tier.MinChaos = minC; tier.Weight = weight; this.SaveSettings(); }
-                    ImGui.SameLine();
-                    if (ImGui.SmallButton($"X##td_{i}"))
-                    {
-                        this.Settings.RewardTiers.RemoveAt(i);
-                        this.SaveSettings();
-                        break;
-                    }
-                }
-                if (ImGui.SmallButton("Add tier"))
-                {
-                    this.Settings.RewardTiers.Add(new RewardTierRule { MinChaos = 100f, Weight = 1f });
-                    this.SaveSettings();
-                }
-            }
-
-
-
-            if (ImGui.CollapsingHeader("Diagnostics"))
-            {
-                ImGui.Text($"Detonator: {this.hasDetonator} | Nodes: {this.nodes.Count} | Placed: {this.placedCoords.Count}");
-                float minDetDist = float.MaxValue;
-                foreach (var n in this.nodes)
-                    minDetDist = MathF.Min(minDetDist, Vector2.Distance(this.detonatorPos, n.GridPos));
-                ImGui.Text($"MinDetDist={minDetDist:F1} | ActivePath={this.planner.ActivePath.Count}");
-                float maxStep = 0f;
-                int blockedSteps = 0;
-                var walkArea = Core.States.InGameStateObject.CurrentAreaInstance;
-                var wGrid = walkArea.GridWalkableData;
-                int wBpr = walkArea.TerrainMetadata.BytesPerRow;
-                for (int i = 0; i < this.planner.ActivePath.Count; i++)
-                {
-                    var p = this.planner.ActivePath[i];
-                    var prevP = i == 0 ? this.detonatorPos : this.planner.ActivePath[i - 1];
-                    maxStep = MathF.Max(maxStep, Vector2.Distance(prevP, p));
-                    int gx = (int)p.X, gy = (int)p.Y;
-                    int byteIdx = (gy * wBpr) + (gx >> 1);
-                    if (gx < 0 || gy < 0 || wBpr <= 0 || (uint)byteIdx >= (uint)wGrid.Length)
-                    {
-                        blockedSteps++;
-                    }
-                    else
-                    {
-                        int nibble = (gx & 1) == 0 ? (wGrid[byteIdx] & 0xF) : (wGrid[byteIdx] >> 4);
-                        if (nibble == 0) blockedSteps++;
-                    }
-                }
-                ImGui.Text($"MaxStep={maxStep:F1} | Blocked={blockedSteps}");
-                if (ImGui.SmallButton("Save snapshot"))
-                {
-                    var sb = new System.Text.StringBuilder();
-                    var snapArea = Core.States.InGameStateObject.CurrentAreaInstance;
-                    sb.AppendLine($"=== {DateTime.Now:yyyy-MM-dd HH:mm:ss} hash={snapArea.AreaHash} det={this.detonatorPos} ===");
-                    for (int i = 0; i < this.placedCoords.Count; i++)
-                    {
-                        var prev = i == 0 ? this.detonatorPos : this.placedCoords[i - 1];
-                        sb.AppendLine($"P{i + 1}={this.placedCoords[i]} step={Vector2.Distance(prev, this.placedCoords[i]):F2}");
-                    }
-                    foreach (var n in this.nodes)
-                    {
-                        float d1 = this.placedCoords.Count > 0 ? Vector2.Distance(this.placedCoords[^1], n.GridPos) : -1f;
-                        sb.AppendLine($"rem #{n.EntityId} pos={n.GridPos} s={n.Sockets} anc={n.AnchorRuneIdx} dLast={d1:F2}");
-                    }
-                    foreach (var p in ReadMapMods(snapArea))
-                    {
-                        var (id, val) = ReadStatPair(p);
-                        if (val != 0) sb.AppendLine($"mapMod {id}={val}");
-                    }
-                    foreach (var p in snapArea.ReadAreaStats())
-                    {
-                        var (id, val) = ReadStatPair(p);
-                        if (val != 0) sb.AppendLine($"areaStat {id}={val}");
-                    }
-                    File.AppendAllText(Path.Join(this.DllDirectory, "snapshots.log"), sb.ToString());
-                }
-
-
-                ImGui.Text($"Recipes: {this.catalog.Recipes.Count} | Runes: {this.catalog.RuneNames.Count} | DetPos: {this.detonatorPos}");
-
-                var chkArea = Core.States.InGameStateObject.CurrentAreaInstance;
-                var chkMods = ReadMapMods(chkArea);
-                bool hasRad = false, hasRng = false, hasChg = false, hasDup = false;
-                foreach (var p in chkArea.ReadAreaStats())
-                {
-                    var (sid, sval) = ReadStatPair(p);
-                    if (sval == 0) continue;
-                    if (sid == this.Settings.RadiusStatId) hasRad = true;
-                    else if (sid == this.Settings.PlacementRangeStatId) hasRng = true;
-                    else if (sid == this.Settings.ChargesStatId) hasChg = true;
-                    else if (sid == this.Settings.DuplicatedRunicMonstersStatId) hasDup = true;
-                }
-                ImGui.Text($"PostPatch | MapMods={chkMods.Length} | hit R={hasRad} L={hasRng} K={hasChg} Dup={hasDup}");
-
-                double dbgDiv = 0;
-                bool hasDiv = this.prices != null && this.prices.TryGetChaosPrice("Divine Orb", out dbgDiv);
-                int dbgMatch = 0, dbgPriced = 0;
-                if (this.nodes.Count > 0)
-                {
-                    var n0 = this.nodes[0];
-                    foreach (var r in this.catalog.Recipes)
-                    {
-                        if (!RecipeCatalog.Matches(r, chkArea.CurrentAreaLevel, n0.Sockets, n0.AnchorRuneIdx)) continue;
-                        dbgMatch++;
-                        if (this.prices != null && this.prices.TryGetChaosPrice(r.RewardName, out var c) && c >= this.GetMinThresholdChaos())
-                            dbgPriced++;
-                    }
-                }
-                int byLvl = 0, bySock = 0, byAnc = 0;
-                if (this.nodes.Count > 0)
-                {
-                    var n0 = this.nodes[0];
-                    foreach (var r in this.catalog.Recipes)
-                    {
-                        if (r.MinLevel <= chkArea.CurrentAreaLevel && chkArea.CurrentAreaLevel <= r.MaxLevel) byLvl++;
-                        if (r.RuneIndices.Length == n0.Sockets) bySock++;
-                        if (Array.IndexOf(r.RuneIndices, n0.AnchorRuneIdx) >= 0) byAnc++;
-                    }
-                }
-                ImGui.Text($"MatchDbg | lvl={chkArea.CurrentAreaLevel} byLvl={byLvl} bySock={bySock} byAnc={byAnc} match={dbgMatch}");
-
-
-                foreach (var (k, ent) in Core.States.InGameStateObject.CurrentAreaInstance.AwakeEntities)
-                {
-                    if (ent.Path != RemnantPath) continue;
-                    bool ok = this.socketReader.TryRead(ent, out var st);
-                    string lockInfo = st.LockedRuneNames is { Length: > 0 } ? $" [{string.Join(", ", st.LockedRuneNames)}]" : string.Empty;
-                    ImGui.Text($"rem #{k.id} ok={ok} s={st.Sockets} ancSlot={st.AnchorSlot} ancRune={st.AnchorRuneIdx} mask=0x{st.CarrySlotsMask:X} act={st.ActivatedState} lock=0x{st.LockedRecipePtr:X}{lockInfo} fb={st.UsedFallback}");
-                }
-                foreach (var node in this.nodes)
-                    ImGui.Text($"#{node.EntityId} val={node.ValueScore:F1} carry={node.CarryRuneWeight:F1} reroll={node.CanReroll}");
-
-                var curArea = Core.States.InGameStateObject.CurrentAreaInstance;
-                var mapModIds = new HashSet<int>();
-                foreach (var mp in ReadMapMods(curArea))
-                {
-                    var (mId, mVal) = ReadStatPair(mp);
-                    if (mVal != 0) mapModIds.Add(mId);
-                }
-                foreach (var pair in curArea.ReadAreaStats())
-                {
-                    var (statId, statVal) = ReadStatPair(pair);
-                    if (statVal != 0 && (mapModIds.Count == 0 || mapModIds.Contains(statId)))
-                        ImGui.Text($"modStat {statId} = {statVal}");
-                }
-                foreach (var (k, ent) in curArea.AwakeEntities)
-                {
-                    if (ent.Path != DetonatorPath) continue;
-                    ImGui.Text($"det #{k.id}");
-                    if (ent.TryGetComponent<StateMachine>(out var dsm) && dsm.States != null)
-                        foreach (var s in dsm.States)
-                            ImGui.Text($"  detState {s.Name} = {s.Value}");
-                }
-
-            }
-        }
-
-        private static (int Id, int Value) ReadStatPair<T>(T stat) where T : unmanaged
-        {
-            var ints = MemoryMarshal.Cast<T, int>(MemoryMarshal.CreateReadOnlySpan(ref stat, 1));
-            return ints.Length >= 2 ? (ints[0], ints[1]) : (0, 0);
-        }
-
-        private static GameOffsets.Objects.Components.StatArrayStruct[] ReadMapMods(AreaInstance area)
-        {
-            try
-            {
-                var h = Core.Process.GetType().GetProperty("Handle",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)?.GetValue(Core.Process);
-                if (h == null || area.Address == IntPtr.Zero) return [];
-                var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
-                var rm = h.GetType().GetMethod("ReadMemory", flags, new[] { typeof(IntPtr) })
-                    ?.MakeGenericMethod(typeof(GameOffsets.Natives.StdVector));
-                var rv = h.GetType().GetMethod("ReadStdVector", flags, new[] { typeof(GameOffsets.Natives.StdVector) })
-                    ?.MakeGenericMethod(typeof(GameOffsets.Objects.Components.StatArrayStruct));
-                if (rm == null || rv == null) return [];
-                var vec = (GameOffsets.Natives.StdVector)rm.Invoke(
-                    h, new object[] { area.Address + GameOffsets.Objects.States.InGameState.AreaInstanceOffsets.MapModsOffset })!;
-                if (vec.First == IntPtr.Zero || vec.Last > vec.End || vec.TotalElements(2 * sizeof(int)) is <= 0 or > 4096)
-                    return [];
-                return (GameOffsets.Objects.Components.StatArrayStruct[]?)rv.Invoke(h, new object[] { vec }) ?? [];
-            }
-            catch { return []; }
-        }
-
-
-
-
-        private void ComputeAreaParams(
-            AreaInstance area, out int maxK, out float rangeL, out float radiusR, out bool dupRunic)
-        {
-            float radPct = 0f, rangePct = 0f, chargesPct = 0f;
-            dupRunic = false;
-            var modIds = new HashSet<int>();
-            foreach (var mp in ReadMapMods(area))
-            {
-                var (mId, mVal) = ReadStatPair(mp);
-                if (mVal != 0) modIds.Add(mId);
-            }
-            foreach (var pair in area.ReadAreaStats())
-            {
-                var (id, val) = ReadStatPair(pair);
-                if (id == 0 || (modIds.Count > 0 && !modIds.Contains(id))) continue;
-                if (id == this.Settings.RadiusStatId) radPct += val;
-                else if (id == this.Settings.PlacementRangeStatId) rangePct += val;
-                else if (id == this.Settings.ChargesStatId) chargesPct += val;
-                else if (id == this.Settings.DuplicatedRunicMonstersStatId && val > 0) dupRunic = true;
-            }
-            maxK = Math.Max(1, (int)MathF.Floor(this.Settings.BaseCharges * (1f + chargesPct / 100f)) + this.Settings.ChargesOffset);
-            rangeL = MathF.Max(1f, this.Settings.BasePlacementRange * (1f + rangePct / 100f) + this.Settings.PlacementRangeOffset);
-            radiusR = MathF.Max(1f, this.Settings.BaseBlastRadius * (1f + radPct / 100f) + this.Settings.RadiusOffset);
-        }
-    }
-}
