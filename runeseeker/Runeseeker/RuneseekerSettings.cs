@@ -44,6 +44,8 @@
         public bool IgnoreWavesInUniqueMode;
         public int MinFinalSockets;
         public bool ShowSummaryWindow;
+        public string ActiveProfile = "Default";
+        public Dictionary<string, int[]> SavedProfiles = new();
         public bool ShowRemnantOutsideLabels = true;
         public Dictionary<string, float> RuneWeightsByName = new();
         public List<RewardTierRule> RewardTiers = new()

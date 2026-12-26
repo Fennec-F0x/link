@@ -202,7 +202,7 @@
                 float reroll = cfg.ConsiderRerolls && n.CanReroll
                     ? MathF.Max(0f, cfg.RerollExpectedValue - freshW) * (remSteps / (float)Math.Max(1, maxSteps))
                     : 0f;
-                gain += (carryBefore * waves) + reroll;
+                gain += ((carryBefore + freshW) * waves) + reroll;
                 addedCarry += freshW;
             }
         }
@@ -300,10 +300,20 @@
                         float val = node.PlanScore >= 0f ? node.PlanScore : node.ValueScore;
                         if (cfg.PlannerMode == 2)
                         {
-                            float rerollBonus = node.CanReroll
-                                ? MathF.Max(0f, cfg.RerollExpectedValue - node.CarryRuneWeight)
+                            float nodeVal = cfg.IncludeRewardTiers && node.PlanScore >= 0f ? node.PlanScore : 0f;
+                            ulong nb = node.CarryRunesMask & ~bn.CollectedRunesMask;
+                            float nw = 0f;
+                            var rwArr = runeWeights ?? Array.Empty<float>();
+                            for (int b = 0; nb != 0 && b < 64; b++)
+                                if ((nb & (1UL << b)) != 0)
+                                {
+                                    float rw = b < rwArr.Count ? rwArr[b] : 0f;
+                                    nw += cfg.Mode2Strategy == 1 ? (rw > 0f ? 1f : 0f) : rw;
+                                }
+                            float rerollBonus = cfg.ConsiderRerolls && node.CanReroll
+                                ? MathF.Max(0f, cfg.RerollExpectedValue - nw) * (rem / (float)Math.Max(1, maxCharges))
                                 : 0f;
-                            val += (node.CarryRuneWeight * (1f + (rem * cfg.EarlyStepMultiplier))) + rerollBonus;
+                            val = nodeVal + nw + rerollBonus;
                         }
                         if (val <= 0f) continue;
                         float d = Vector2.Distance(pos, node.GridPos);

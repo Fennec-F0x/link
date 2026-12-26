@@ -38,6 +38,7 @@ namespace Runeseeker
         private Vector2 cachedDetonatorPos;
         private readonly Dictionary<uint, Vector2> seenDetonatorsById = new();
         private bool forceRebuild;
+        private bool summaryReadable = true;
         private string SettingPathname => Path.Join(this.DllDirectory, "config", "settings.txt");
 
         public override void OnEnable(bool isGameOpened)
@@ -387,7 +388,7 @@ namespace Runeseeker
             bool showMapOverlay = largeMap.IsVisible && !ui.IsAnyLargePanelOpen && this.panelRows.Count == 0;
             if (showMapOverlay)
             {
-                this.DrawMapMarkers(largeMap, pGrid, radiusR);
+                this.DrawMapMarkers(largeMap, pGrid, radiusR, rangeL);
                 this.DrawRecipesWindow(area.CurrentAreaLevel);
             }
 
@@ -403,6 +404,8 @@ namespace Runeseeker
                 ImGui.End();
                 return;
             }
+            ImGui.Checkbox("Readable mode", ref this.summaryReadable);
+
             if (ImGui.CollapsingHeader("Active rules"))
             {
                 ImGui.Text($"Mode={this.Settings.PlannerMode} | Strat={this.Settings.Mode2Strategy} | Tiers={this.Settings.IncludeRewardTiers} | FullRebuild={this.Settings.FullRebuildNoPenalty}");
@@ -415,13 +418,23 @@ namespace Runeseeker
                     int waves = Math.Max(1, n.Sockets - 1);
                     if (ImGui.TreeNode($"#{n.EntityId} | S={n.Sockets} (W={waves}) | CarryW={n.CarryRuneWeight:F1} | Plan={n.PlanScore:F1} | {(n.LockedRuneNames != null ? "locked" : "raw")}##sum_{n.EntityId}"))
                     {
-                        ImGui.Text($"Price={this.FormatRoundedPrice(n.ValueScore)} | CanReroll={n.CanReroll} | Mask=0x{n.CarryRunesMask:X}");
+                        string rerollTag = !this.Settings.ConsiderRerolls || !n.CanReroll
+                            ? "no"
+                            : (n.CarryRuneWeight < this.Settings.RerollExpectedValue ? "yes (weight < thr)" : (this.Settings.MinFinalSockets > 0 && n.Sockets < this.Settings.MinFinalSockets ? "only if final (low sockets)" : "no (above thr)"));
+                        ImGui.Text(this.summaryReadable
+                            ? $"Price: {this.FormatRoundedPrice(n.ValueScore)} | Reroll: {rerollTag}"
+                            : $"Price={this.FormatRoundedPrice(n.ValueScore)} | CanReroll={n.CanReroll} | Mask=0x{n.CarryRunesMask:X}");
                         for (int b = 0; b < 64 && b < this.catalog.RuneWeightsByIndex.Length; b++)
                             if ((n.CarryRunesMask & (1UL << b)) != 0)
-                                ImGui.Text($"  rune#{b}: w={this.catalog.RuneWeightsByIndex[b]:F2}");
+                            {
+                                string rName = this.catalog.RuneNames.TryGetValue(b, out var rn) ? rn : $"rune#{b}";
+                                ImGui.Text(this.summaryReadable
+                                    ? $"  {rName}: weight {this.catalog.RuneWeightsByIndex[b]:F2}"
+                                    : $"  rune#{b} ({rName}): w={this.catalog.RuneWeightsByIndex[b]:F2}");
+                            }
                         ImGui.TreePop();
-                    }
                 }
+            }
             }
             if (ImGui.CollapsingHeader($"Chain steps ({this.planner.ActivePath.Count})"))
             {
@@ -454,7 +467,7 @@ namespace Runeseeker
         }
 
 
-        private void DrawMapMarkers(dynamic largeMap, Vector2 pGrid, float radiusR)
+        private void DrawMapMarkers(dynamic largeMap, Vector2 pGrid, float radiusR, float rangeL)
         {
             var dl = ImGui.GetBackgroundDrawList();
             var area = Core.States.InGameStateObject.CurrentAreaInstance;
@@ -462,6 +475,7 @@ namespace Runeseeker
             var heights = area.GridHeightData;
             var baseRes = GameOffsets.Objects.UiElement.UiElementBaseFuncs.BaseResolution;
             float baseDiag = (float)Math.Sqrt((baseRes.X * baseRes.X) + (baseRes.Y * baseRes.Y));
+
             Vector2 ToScreen(Vector2 g)
             {
                 int ix = (int)g.X, iy = (int)g.Y;
@@ -538,11 +552,14 @@ namespace Runeseeker
                     {
                         ulong nb = n.CarryRunesMask & ~seen;
                         float fw = 0f;
-                        for (int b = 0; nb != 0 && b < 64; b++)
-                            if ((nb & (1UL << b)) != 0 && b < this.catalog.RuneWeightsByIndex.Length)
-                                fw += this.catalog.RuneWeightsByIndex[b];
-                        if (fw < this.Settings.RerollExpectedValue)
+                        float lSq = rangeL * rangeL;
+                        bool reachable = Vector2.DistanceSquared(this.detonatorPos, n.GridPos) <= lSq;
+                        for (int i = 0; !reachable && i < this.planner.ActivePath.Count; i++)
+                            if (Vector2.DistanceSquared(this.planner.ActivePath[i], n.GridPos) <= lSq)
+                                reachable = true;
+                        if (reachable && fw < this.Settings.RerollExpectedValue)
                             dl.AddText(new Vector2(sp.X + 8f, sp.Y - 22f), 0xAA88D7FFu, "[REROLL?]");
+
                     }
                 }
             }

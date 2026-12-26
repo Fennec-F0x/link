@@ -12,6 +12,8 @@
     {
         private const BindingFlags Flags =
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        private static object? cachedHandle;
+        private static MethodInfo? rmVec, rmPtr, rmInt, rmArr, rvLong, rvInt;
 
         public bool TryRead(Entity entity, out RemnantSocketState state)
         {
@@ -53,16 +55,21 @@
             lockedRunes = null;
             try
             {
-                var h = Core.Process.GetType().GetProperty("Handle", Flags)?.GetValue(Core.Process);
-                if (h == null || smAddress == IntPtr.Zero) return;
-                var hType = h.GetType();
-                var rmVec = hType.GetMethod("ReadMemory", Flags, new[] { typeof(IntPtr) })?.MakeGenericMethod(typeof(StdVector));
-                var rmPtr = hType.GetMethod("ReadMemory", Flags, new[] { typeof(IntPtr) })?.MakeGenericMethod(typeof(IntPtr));
-                var rmInt = hType.GetMethod("ReadMemory", Flags, new[] { typeof(IntPtr) })?.MakeGenericMethod(typeof(int));
-                var rmArr = hType.GetMethod("ReadMemoryArray", Flags, new[] { typeof(IntPtr), typeof(int) })?.MakeGenericMethod(typeof(byte));
-                var rvLong = hType.GetMethod("ReadStdVector", Flags, new[] { typeof(StdVector) })?.MakeGenericMethod(typeof(long));
-                var rvInt = hType.GetMethod("ReadStdVector", Flags, new[] { typeof(StdVector) })?.MakeGenericMethod(typeof(int));
-                if (rmVec == null || rmPtr == null || rmInt == null || rmArr == null || rvLong == null || rvInt == null) return;
+                if (cachedHandle == null)
+                {
+                    cachedHandle = Core.Process.GetType().GetProperty("Handle", Flags)?.GetValue(Core.Process);
+                    if (cachedHandle == null) return;
+                    var hType = cachedHandle.GetType();
+                    rmVec = hType.GetMethod("ReadMemory", Flags, new[] { typeof(IntPtr) })?.MakeGenericMethod(typeof(StdVector));
+                    rmPtr = hType.GetMethod("ReadMemory", Flags, new[] { typeof(IntPtr) })?.MakeGenericMethod(typeof(IntPtr));
+                    rmInt = hType.GetMethod("ReadMemory", Flags, new[] { typeof(IntPtr) })?.MakeGenericMethod(typeof(int));
+                    rmArr = hType.GetMethod("ReadMemoryArray", Flags, new[] { typeof(IntPtr), typeof(int) })?.MakeGenericMethod(typeof(byte));
+                    rvLong = hType.GetMethod("ReadStdVector", Flags, new[] { typeof(StdVector) })?.MakeGenericMethod(typeof(long));
+                    rvInt = hType.GetMethod("ReadStdVector", Flags, new[] { typeof(StdVector) })?.MakeGenericMethod(typeof(int));
+                }
+                var h = cachedHandle;
+                if (smAddress == IntPtr.Zero || rmVec == null || rmPtr == null || rmInt == null || rmArr == null || rvLong == null || rvInt == null) return;
+
 
                 var listeners = (StdVector)rmVec.Invoke(h, new object[] { smAddress + 0x20 })!;
                 var nodes = (long[]?)rvLong.Invoke(h, new object[] { listeners }) ?? [];
@@ -80,7 +87,7 @@
                         var recRaw = (byte[])rmArr.Invoke(h, new object[] { new IntPtr(lockedRecipePtr), 0x18 })!;
                         int rCnt = BitConverter.ToInt32(recRaw, 0x08);
                         long rArrPtr = BitConverter.ToInt64(recRaw, 0x10);
-                        if (rCnt is > 0 and <= 8 && rArrPtr != 0)
+                        if (rCnt is > 0 and <= 16 && rArrPtr != 0)
                         {
                             var pairs = (byte[])rmArr.Invoke(h, new object[] { new IntPtr(rArrPtr), rCnt * 16 })!;
                             var names = new string[rCnt];

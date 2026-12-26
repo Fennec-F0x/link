@@ -4,6 +4,53 @@
 
         public override void DrawSettings()
         {
+            if (ImGui.CollapsingHeader($"Profiles (Rules v1) — {this.Settings.ActiveProfile}"))
+            {
+                void ApplyPreset(string name, int[] v)
+                {
+                    this.Settings.ActiveProfile = name;
+                    this.Settings.PlannerMode = v[0];
+                    this.Settings.Mode2Strategy = v[1];
+                    this.Settings.IncludeRewardTiers = v[2] != 0;
+                    this.Settings.FullRebuildNoPenalty = v[3] != 0;
+                    this.Settings.IgnoreWavesInUniqueMode = v[4] != 0;
+                    this.Settings.ConsiderRerolls = v[5] != 0;
+                    this.Settings.MinFinalSockets = v[6];
+                    this.SaveSettings();
+                }
+                if (ImGui.SmallButton("Value (Mode 1)")) ApplyPreset("Value (Mode 1)", new[] { 1, 0, 1, 0, 0, 0, 0 });
+                ImGui.SameLine();
+                if (ImGui.SmallButton("M2: Max value")) ApplyPreset("M2: Max value", new[] { 2, 0, 1, 0, 0, 1, 0 });
+                ImGui.SameLine();
+                if (ImGui.SmallButton("M2: Max unique")) ApplyPreset("M2: Max unique", new[] { 2, 1, 0, 1, 1, 1, 0 });
+                ImGui.TextWrapped(this.Settings.PlannerMode == 1
+                    ? "Mode 1: maximizes recipe reward value only."
+                    : (this.Settings.Mode2Strategy == 0
+                        ? "Mode 2 (Max value): unique rune weights * (Sockets - 1) waves + reward tiers."
+                        : "Mode 2 (Max unique): counts distinct runes (weight > 0); waves optional."));
+                ImGui.InputText("Profile name", ref this.Settings.ActiveProfile, 48);
+                ImGui.SameLine();
+                if (ImGui.SmallButton("Save") && !string.IsNullOrWhiteSpace(this.Settings.ActiveProfile))
+                {
+                    this.Settings.SavedProfiles[this.Settings.ActiveProfile.Trim()] = new[]
+                    {
+                        this.Settings.PlannerMode, this.Settings.Mode2Strategy,
+                        this.Settings.IncludeRewardTiers ? 1 : 0, this.Settings.FullRebuildNoPenalty ? 1 : 0,
+                        this.Settings.IgnoreWavesInUniqueMode ? 1 : 0, this.Settings.ConsiderRerolls ? 1 : 0,
+                        this.Settings.MinFinalSockets,
+                    };
+                    this.SaveSettings();
+                }
+                foreach (var (pName, pVals) in this.Settings.SavedProfiles)
+                {
+                    if (pVals.Length < 7) continue;
+                    if (ImGui.SmallButton($"Load {pName}##lp_{pName}")) { ApplyPreset(pName, pVals); break; }
+                    ImGui.SameLine();
+                    if (ImGui.SmallButton($"X##dp_{pName}")) { this.Settings.SavedProfiles.Remove(pName); this.SaveSettings(); break; }
+                }
+            }
+
+
             if (ImGui.SliderInt("Planner mode (1=Value, 2=Runes)", ref this.Settings.PlannerMode, 1, 2))
                 this.SaveSettings();
 
@@ -59,12 +106,17 @@
                 this.Settings.MinRewardPriceChaos = Math.Clamp(this.Settings.MinRewardPriceChaos, minVal, 50f);
                 this.SaveSettings();
             }
-            ImGui.InputFloat("Change penalty", ref this.Settings.ChangePenalty);
-            ImGui.InputFloat("Snap tolerance", ref this.Settings.SnapTolerance);
-            ImGui.InputInt("Radius statId", ref this.Settings.RadiusStatId);
-            ImGui.InputInt("Placement statId", ref this.Settings.PlacementRangeStatId);
-            ImGui.InputInt("Charges statId", ref this.Settings.ChargesStatId);
-            ImGui.InputInt("Duplicated runic statId", ref this.Settings.DuplicatedRunicMonstersStatId);
+
+            if (ImGui.CollapsingHeader("Advanced / Technical"))
+            {
+                if (ImGui.InputFloat("Change penalty", ref this.Settings.ChangePenalty)) this.SaveSettings();
+                if (ImGui.InputFloat("Snap tolerance", ref this.Settings.SnapTolerance)) this.SaveSettings();
+                if (ImGui.InputInt("Radius statId", ref this.Settings.RadiusStatId)) this.SaveSettings();
+                if (ImGui.InputInt("Placement statId", ref this.Settings.PlacementRangeStatId)) this.SaveSettings();
+                if (ImGui.InputInt("Charges statId", ref this.Settings.ChargesStatId)) this.SaveSettings();
+                if (ImGui.InputInt("Duplicated runic statId", ref this.Settings.DuplicatedRunicMonstersStatId)) this.SaveSettings();
+            }
+
             if (ImGui.CollapsingHeader("Rune weights (Mode 2)"))
             {
                 for (int cat = 0; cat < 2; cat++)
@@ -117,7 +169,7 @@
             }
 
 
-
+            /*
             if (ImGui.CollapsingHeader("Diagnostics"))
             {
                 ImGui.Text($"Detonator: {this.hasDetonator} | Nodes: {this.nodes.Count} | Placed: {this.placedCoords.Count}");
@@ -252,8 +304,9 @@
                         foreach (var s in dsm.States)
                             ImGui.Text($"  detState {s.Name} = {s.Value}");
                 }
-
+            
             }
+            */
         }
 
         private static (int Id, int Value) ReadStatPair<T>(T stat) where T : unmanaged
