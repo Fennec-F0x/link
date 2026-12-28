@@ -40,7 +40,6 @@
             string[]? lockedRunes = null;
             if (!usedFallback)
                 ReadStationExtra(sm.Address, sockets, anchorSlot, out carryMask, out lockedRecipePtr, out lockedRunes);
-            if (lockedRecipePtr != 0) rerolled = true;
             state = new RemnantSocketState(
                 sockets, anchorSlot, anchorRuneIdx, carryMask, activated, rerolled, usedFallback, lockedRecipePtr, lockedRunes);
             return sockets > 0;

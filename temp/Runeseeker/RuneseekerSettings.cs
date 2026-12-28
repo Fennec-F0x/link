@@ -32,6 +32,7 @@
         public int MaxBlockedLineCells = 2;
         public float ChangePenalty = 1.5f;
         public int BeamWidth = 96;
+        public int ReplanMode;
         public float LargeMapScaleMultiplier = 1f;
         public float LargeMapOffsetX;
         public float LargeMapOffsetY;
