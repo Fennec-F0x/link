@@ -1,3 +1,213 @@
+            if (this.Settings.PlannerMode == 2 && this.Settings.ConsiderRerolls)
+            {
+                int lastStep = this.planner.ActivePath.Count - 1;
+                ulong seen = 0;
+                var midFresh = new Dictionary<uint, float>();
+                var midSet = new HashSet<uint>();
+                var lastSet = new HashSet<uint>();
+                for (int i = 0; i <= lastStep; i++)
+                {
+                    foreach (var n in this.nodes)
+                    {
+                        if (Vector2.DistanceSquared(this.planner.ActivePath[i], n.GridPos) > rSq) continue;
+                        if (i == lastStep) { lastSet.Add(n.EntityId); continue; }
+                        if (!midSet.Add(n.EntityId)) continue;
+                        ulong nb = n.CarryRunesMask & ~seen;
+                        seen |= nb;
+                        float fw = 0f;
+                        for (int b = 0; nb != 0 && b < 64; b++)
+                            if ((nb & (1UL << b)) != 0 && b < this.catalog.RuneWeightsByIndex.Length)
+                                fw += this.catalog.RuneWeightsByIndex[b];
+                        midFresh[n.EntityId] = fw;
+                    }
+                }
+                foreach (var n in this.nodes)
+                {
+                    if (!n.CanReroll) continue;
+                    var sp = ToScreen(n.GridPos);
+                    if (midSet.Contains(n.EntityId) && midFresh[n.EntityId] < this.Settings.RerollExpectedValue)
+                        dl.AddText(new Vector2(sp.X + 8f, sp.Y - 22f), 0xFF00D7FFu, "[REROLL]");
+                    else if (!midSet.Contains(n.EntityId) && lastSet.Contains(n.EntityId) && this.Settings.MinFinalSockets > 0 && n.Sockets < this.Settings.MinFinalSockets)
+                        dl.AddText(new Vector2(sp.X + 8f, sp.Y - 22f), 0xFF00D7FFu, "[REROLL]");
+                    else if (!midSet.Contains(n.EntityId) && !lastSet.Contains(n.EntityId))
+                    {
+                        ulong nb = n.CarryRunesMask & ~seen;
+                        float fw = 0f;
+                        float lSq = rangeL * rangeL;
+                        bool reachable = Vector2.DistanceSquared(this.detonatorPos, n.GridPos) <= lSq;
+                        for (int b = 0; nb != 0 && b < 64; b++)
+                            if ((nb & (1UL << b)) != 0 && b < this.catalog.RuneWeightsByIndex.Length)
+                                fw += this.catalog.RuneWeightsByIndex[b];
+                        for (int i = 0; !reachable && i < this.planner.ActivePath.Count; i++)
+                            if (Vector2.DistanceSquared(this.planner.ActivePath[i], n.GridPos) <= lSq)
+                                reachable = true;
+                        if (reachable && fw < this.Settings.RerollExpectedValue)
+                            dl.AddText(new Vector2(sp.X + 8f, sp.Y - 22f), 0xAA88D7FFu, "[REROLL?]");
+
+                    }
+                }
+            }
+
+            if (this.Settings.ShowIdsOnRemnants || this.Settings.ShowMarkersOnMinimap)
+            {
+                var world = Core.States.InGameStateObject.CurrentWorldInstance;
+                var remArea = Core.States.InGameStateObject.CurrentAreaInstance;
+                foreach (var n in this.nodes)
+                {
+                    if (this.Settings.ShowMarkersOnMinimap)
+                    {
+                        var sp = ToScreen(n.GridPos);
+                        dl.AddText(new Vector2(sp.X + 8f, sp.Y + 6f), 0xFFFFFFFFu, $"#{n.EntityId}");
+                    }
+                    if (this.Settings.ShowIdsOnRemnants)
+                    {
+                        foreach (var (k, ent) in remArea.AwakeEntities)
+                        {
+                            if (k.id != n.EntityId || !ent.TryGetComponent<Render>(out var ren)) continue;
+                            var wp = world.WorldToScreen(ren.WorldPosition);
+                            dl.AddText(new Vector2(wp.X - 16f, wp.Y + 8f), 0xFFFFFFFFu, $"#{n.EntityId}");
+                            if (n.ValueScore > 0f)
+                                dl.AddText(new Vector2(wp.X - 16f, wp.Y - 12f), 0xFF00D7FFu, this.FormatRoundedPrice(n.ValueScore));
+                            break;
+                        }
+                    }
+                }
+
+            }
+        }
+
+        private static readonly string[] CurrencyLabels = { "Divine", "Chaos", "Exalt" };
+
+        private double GetMinThresholdChaos()
+        {
+            if (this.prices == null) return this.Settings.MinRewardPriceChaos;
+            double unit = this.Settings.DisplayCurrency switch
+            {
+                0 => this.prices.TryGetChaosPrice("Divine Orb", out var d) ? d : 100.0,
+                2 => this.prices.TryGetChaosPrice("Exalted Orb", out var e) ? e : 1.0,
+                _ => 1.0,
+            };
+            return this.Settings.MinRewardPriceChaos * unit;
+        }
+
+        private string FormatRoundedPrice(double priceChaos)
+        {
+            double divRate = this.prices != null && this.prices.TryGetChaosPrice("Divine Orb", out var d) ? d : 100.0;
+            double exRate = this.prices != null && this.prices.TryGetChaosPrice("Exalted Orb", out var e) ? e : 1.0;
+            return this.Settings.DisplayCurrency switch
+            {
+                0 => $"{Math.Floor((priceChaos / divRate) * 100.0) / 100.0:F2} divine",
+                1 => $"{Math.Floor(priceChaos * 10.0) / 10.0:F1} chaos",
+                _ => $"{Math.Floor(priceChaos / exRate):F0} exalt",
+            };
+        }
+
+        private long nextPanelScanTick;
+        private IntPtr panelWinAddr;
+        private readonly List<(IntPtr Addr, double Chaos, bool IsBestRune)> panelRows = new();
+
+        private void DrawRuneshapePanelOverlay(int areaLevel)
+        {
+            if (this.prices == null) return;
+            long now = Environment.TickCount64;
+            if (now >= this.nextPanelScanTick)
+            {
+                this.nextPanelScanTick = now + 250;
+                this.panelRows.Clear();
+                var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+                var h = Core.Process.GetType().GetProperty("Handle", flags)?.GetValue(Core.Process);
+                var rmOff = h?.GetType().GetMethod("ReadMemory", flags, new[] { typeof(IntPtr) })
+                    ?.MakeGenericMethod(typeof(GameOffsets.Objects.UiElement.UiElementBaseOffset));
+                var rvPtr = h?.GetType().GetMethod("ReadStdVector", flags, new[] { typeof(GameOffsets.Natives.StdVector) })
+                    ?.MakeGenericMethod(typeof(IntPtr));
+                var root = Core.States.InGameStateObject.GameUi.Address;
+                if (h != null && rmOff != null && rvPtr != null && root != IntPtr.Zero)
+                {
+                    bool TryKids(IntPtr addr, out IntPtr[] kids)
+                    {
+                        kids = [];
+                        if (addr == IntPtr.Zero) return false;
+                        if (rmOff.Invoke(h, new object[] { addr }) is not GameOffsets.Objects.UiElement.UiElementBaseOffset off) return false;
+                        if (addr != root && !GameOffsets.Objects.UiElement.UiElementBaseFuncs.IsVisibleChecker(off.Flags)) return false;
+                        kids = rvPtr.Invoke(h, new object[] { off.ChildrensPtr }) as IntPtr[] ?? [];
+                        return true;
+                    }
+
+                    var parents = new Dictionary<IntPtr, IntPtr>();
+                    var q = new Queue<IntPtr>();
+                    q.Enqueue(root);
+                    IntPtr title = IntPtr.Zero;
+                    while (q.Count > 0 && parents.Count < 8000)
+                    {
+                        var cur = q.Dequeue();
+                        if (!TryKids(cur, out var kids)) continue;
+                        var txt = GameHelper.RemoteObjects.UiElement.UiElementBase.ReadLabelText(cur).Split('\n')[0].Trim();
+                        if (string.Equals(txt, "Runeshape Combinations", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(txt, "Рунотворческие комбинации", StringComparison.OrdinalIgnoreCase))
+                        {
+                            title = cur;
+                            break;
+                        }
+                        foreach (var c in kids)
+                            if (c != IntPtr.Zero && parents.TryAdd(c, cur)) q.Enqueue(c);
+                    }
+
+                    if (title != IntPtr.Zero)
+                    {
+                        var win = title;
+                        for (int i = 0; i < 4 && parents.TryGetValue(win, out var up) && up != root; i++) win = up;
+                        this.panelWinAddr = title;
+                        var parsed = new List<(IntPtr Addr, string Reward, double Chaos, float RuneW)>();
+                        float maxW = 0f;
+                        var seen = new HashSet<IntPtr>();
+                        q.Clear();
+                        q.Enqueue(win);
+                        while (q.Count > 0 && seen.Count < 2000)
+                        {
+                            var cur = q.Dequeue();
+                            if (cur == IntPtr.Zero || !seen.Add(cur) || !TryKids(cur, out var kids)) continue;
+                            var txt = GameHelper.RemoteObjects.UiElement.UiElementBase.ReadLabelText(cur).Split('\n')[0].Trim();
+                            if (cur != title && txt.Length > 0 && !txt.StartsWith("[dnt-", StringComparison.Ordinal) && !txt.StartsWith("Skill:", StringComparison.Ordinal))
+                            {
+                                int qty = 1;
+                                string reward = txt;
+                                var en = System.Text.RegularExpressions.Regex.Match(txt, @"^(\d{1,3})x\s+(.+)$");
+                                var ru = System.Text.RegularExpressions.Regex.Match(txt, @"^(.+?)\s*\((\d{1,3})\)$");
+                                if (en.Success) { qty = Math.Max(1, int.Parse(en.Groups[1].Value)); reward = en.Groups[2].Value.Trim(); }
+                                else if (ru.Success) { reward = ru.Groups[1].Value.Trim(); qty = Math.Max(1, int.Parse(ru.Groups[2].Value)); }
+                                bool hasValidRecipe = false;
+                                foreach (var r in this.catalog.Recipes)
+                                    if (r.RuneIndices.Length >= 3 && r.RewardCount == qty &&
+                                        (areaLevel <= 0 || (areaLevel >= r.MinLevel && areaLevel <= r.MaxLevel)) &&
+                                        string.Equals(r.RewardName, reward, StringComparison.OrdinalIgnoreCase))
+                                    { hasValidRecipe = true; break; }
+                                if (!hasValidRecipe) { foreach (var c in kids) q.Enqueue(c); continue; }
+                                double totalChaos = this.prices.TryGetChaosPrice(reward, out var unit) ? unit * qty : 0;
+                                float rw = 0f;
+                                if (this.Settings.PlannerMode == 2)
+                                {
+                                    foreach (var r in this.catalog.Recipes)
+                                    {
+                                        if (areaLevel < r.MinLevel || areaLevel > r.MaxLevel) continue;
+                                        if (!string.Equals(r.RewardName, reward, StringComparison.OrdinalIgnoreCase)) continue;
+                                        foreach (var ri in r.RuneIndices)
+                                            if ((uint)ri < (uint)this.catalog.RuneWeightsByIndex.Length)
+                                                rw = MathF.Max(rw, this.catalog.RuneWeightsByIndex[ri]);
+                                    }
+                                    if (rw > maxW) maxW = rw;
+                                }
+                                if (totalChaos > 0 || rw > 0f)
+                                    parsed.Add((cur, reward, totalChaos, rw));
+                            }
+                            foreach (var c in kids) q.Enqueue(c);
+                        }
+
+                        foreach (var p in parsed)
+                            this.panelRows.Add((p.Addr, p.Chaos, this.Settings.PlannerMode == 2 && maxW > 0f && MathF.Abs(p.RuneW - maxW) < 0.001f));
+                    }
+                }
+            }
+
             if (this.panelRows.Count == 0) return;
             var dl = ImGui.GetBackgroundDrawList();
             double minChaos = this.GetMinThresholdChaos();
@@ -154,6 +364,20 @@
                     ImGui.SameLine();
                     if (ImGui.SmallButton($"X##dp_{pName}")) { this.Settings.SavedProfiles.Remove(pName); this.SaveSettings(); break; }
                 }
+                void DrawProfilePicker(string label, ref string current)
+                {
+                    string preview = string.IsNullOrEmpty(current) ? "(none)" : current;
+                    if (ImGui.BeginCombo(label, preview))
+                    {
+                        if (ImGui.Selectable("(none)", string.IsNullOrEmpty(current))) { current = string.Empty; this.SaveSettings(); }
+                        foreach (var name in this.Settings.SavedProfiles.Keys)
+                            if (ImGui.Selectable(name, current == name)) { current = name; this.SaveSettings(); }
+                        ImGui.EndCombo();
+                    }
+                }
+                DrawProfilePicker("Auto profile: Map", ref this.Settings.MapProfileName);
+                DrawProfilePicker("Auto profile: Logbook", ref this.Settings.LogbookProfileName);
+
             }
 
 
@@ -240,6 +464,15 @@
                 string[] replanModes = { "Plan + Fan (auto)", "Plan only", "Fan only (legacy)" };
                 if (ImGui.Combo("Replan mode", ref this.Settings.ReplanMode, replanModes, replanModes.Length))
                     this.SaveSettings();
+
+                if (ImGui.Checkbox("Show safe click zone", ref this.Settings.ShowSafeClickZone))
+                    this.SaveSettings();
+
+                if (ImGui.InputFloat("Rollback trigger rune weight", ref this.Settings.RollbackTriggerRuneWeight)) this.SaveSettings();
+                if (ImGui.InputFloat("Rollback min gain %", ref this.Settings.RollbackMinGainPercent)) this.SaveSettings();
+                if (ImGui.InputFloat("Rollback min gain score", ref this.Settings.RollbackMinGainScore)) this.SaveSettings();
+                if (ImGui.Checkbox("Rollback alert sound (rollback.wav)", ref this.Settings.RollbackAlertSound)) this.SaveSettings();
+
 
 
                 if (ImGui.InputFloat("Change penalty", ref this.Settings.ChangePenalty)) this.SaveSettings();
